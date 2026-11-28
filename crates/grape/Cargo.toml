@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 gobol-cli = { workspace = true }
 gobol-codegen = { workspace = true }
+clap = { workspace = true }
 colored = { workspace = true }
 git2 = { workspace = true }
 serde = { workspace = true }

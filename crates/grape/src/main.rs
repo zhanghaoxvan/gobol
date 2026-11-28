@@ -1,3 +1,4 @@
+use clap::{CommandFactory, Parser, Subcommand};
 use colored::*;
 use git2::{Repository, ResetType};
 use gobol_cli as gobol;
@@ -193,29 +194,179 @@ fn report_failed_deps() {
         return;
     }
     if let Ok(contents) = fs::read_to_string(GRAPE_ERR)
-        && !contents.trim().is_empty() {
-            eprintln!(
-                "{}",
-                "The following dependencies failed to resolve:".red().bold()
-            );
-            for line in contents.lines() {
-                eprintln!("  {}", line.red());
-            }
+        && !contents.trim().is_empty()
+    {
+        eprintln!(
+            "{}",
+            "The following dependencies failed to resolve:".red().bold()
+        );
+        for line in contents.lines() {
+            eprintln!("  {}", line.red());
         }
+    }
     let _ = fs::remove_file(GRAPE_ERR);
 }
 
 // ============ 主函数 ============
 
+/// Grape - Package Manager for Gobol.
+#[derive(Parser)]
+#[command(
+    name = "grape",
+    bin_name = "grape",
+    about = "Grape - Package Manager for Gobol",
+    after_help = "\
+Examples:
+  grape add gobol-org/math@0.1.0
+  grape add gobol-org/test@0.2.0 --optional
+  grape remove math
+  grape update --latest
+  grape build --release -o myapp"
+)]
+struct GrapeCli {
+    /// Show the version (same as `grape version`)
+    #[arg(long = "version", hide = true)]
+    version_flag: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize a new Gobol project
+    Init,
+    /// Add a dependency (format: user/repo@tag)
+    Add {
+        /// Dependency specification(s): user/repo@tag
+        #[arg(value_name = "user/repo@tag", required = true)]
+        deps: Vec<String>,
+        /// Add as optional dependency
+        #[arg(long)]
+        optional: bool,
+    },
+    /// Remove a dependency
+    Remove {
+        /// Dependency name(s) as declared in grape.toml
+        #[arg(value_name = "name", required = true)]
+        names: Vec<String>,
+    },
+    /// Update dependencies (use --latest for the newest tag)
+    Update {
+        /// Update only this dependency
+        #[arg(value_name = "name")]
+        name: Option<String>,
+        /// Fetch the newest tag from the remote
+        #[arg(long)]
+        latest: bool,
+    },
+    /// List all dependencies
+    List,
+    /// Build and run the Gobol program
+    Run(BuildArgs),
+    /// Debug interactively; set source breakpoints with `-b <line,...>`.
+    ///
+    /// Debugger commands: c continue, s step, b/d <line>, q quit
+    Debug(BuildArgs),
+    /// Compile to native binary
+    Build(BuildArgs),
+    /// Clean build artifacts and cached packages
+    Clean,
+    /// Show the version
+    Version,
+}
+
+/// Build options shared by `grape run`, `grape build` and `grape debug`,
+/// BEFORE merging with the `[build]` section of grape.toml. Tokens after a
+/// `--` separator are captured in `program_args` and handed to the target
+/// program on run.
+#[derive(Clone, clap::Args)]
+struct BuildArgs {
+    /// Enable verbose output
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    /// Skip grape.lock generation and verification
+    #[arg(long)]
+    no_check: bool,
+    /// Release build (optimized); the later of --release/--debug wins
+    #[arg(long, overrides_with = "debug")]
+    release: bool,
+    /// Debug build (default); the later of --release/--debug wins
+    #[arg(long, overrides_with = "release")]
+    debug: bool,
+    /// Optimization level 0-2 (0=none, 1=speed, 2=speed_and_size).
+    /// `-O2` is the attached shorthand.
+    #[arg(short = 'O', long = "opt-level", value_name = "n")]
+    opt_level: Option<usize>,
+    /// Output binary name (default: the project name)
+    #[arg(short, long, value_name = "file")]
+    out: Option<String>,
+    /// Cross-compile for a target triple
+    #[arg(long, value_name = "triple")]
+    target: Option<String>,
+    /// Custom entry symbol (default: main)
+    #[arg(long, value_name = "name")]
+    entry_point: Option<String>,
+    /// Custom linker script (bare-metal / kernel builds)
+    #[arg(long, value_name = "path")]
+    link_script: Option<String>,
+    /// Don't link the C runtime (no_std / bare-metal)
+    #[arg(long)]
+    no_std: bool,
+    /// Route allocations to the non-GC allocator
+    #[arg(long)]
+    no_gc: bool,
+    /// Don't require a main() function (kernel entry)
+    #[arg(long)]
+    no_main: bool,
+    /// Instrument statements for the interactive debugger
+    #[arg(long)]
+    debugger: bool,
+    /// Source line for a breakpoint; repeatable, comma-separated values allowed
+    #[arg(
+        short = 'b',
+        long = "break",
+        visible_alias = "breakpoint",
+        value_name = "line"
+    )]
+    breakpoints: Vec<String>,
+    /// Arguments passed to the program after `--`
+    #[arg(last = true, value_name = "args")]
+    program_args: Vec<String>,
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let cli = GrapeCli::parse();
 
-    if args.len() < 2 {
-        print_help();
-        return;
-    }
+    // `grape --version` is an alias for the `grape version` subcommand.
+    let command = match (cli.version_flag, cli.command) {
+        (true, None) => Some(Commands::Version),
+        (_, command) => command,
+    };
 
-    if let Err(e) = run_command(&args) {
+    let result = match command {
+        Some(Commands::Init) => cmd_init(),
+        Some(Commands::Add { deps, optional }) => cmd_add(&deps, optional),
+        Some(Commands::Remove { names }) => cmd_remove(&names),
+        Some(Commands::Update { name, latest }) => cmd_update(name.as_deref(), latest),
+        Some(Commands::List) => cmd_list(),
+        Some(Commands::Run(args)) => cmd_run(&args),
+        Some(Commands::Debug(args)) => cmd_debug(&args),
+        Some(Commands::Build(args)) => cmd_build(&args),
+        Some(Commands::Clean) => cmd_clean(),
+        Some(Commands::Version) => {
+            println!("Grape version: 0.2.0, binding with Gobol 0.2.0");
+            Ok(())
+        }
+        // `grape` without any subcommand prints the help (exit 0), exactly
+        // like the old hand-rolled dispatch.
+        None => {
+            let _ = GrapeCli::command().print_help();
+            Ok(())
+        }
+    };
+
+    if let Err(e) = result {
         eprintln!("{} {}", "Error:".red().bold(), e);
         eprintln!();
         report_failed_deps();
@@ -223,58 +374,6 @@ fn main() {
     }
 
     report_failed_deps();
-}
-
-fn run_command(args: &[String]) -> Result<()> {
-    match args[1].as_str() {
-        "init" => cmd_init(),
-        "add" => cmd_add(&args[2..]),
-        "remove" => cmd_remove(&args[2..]),
-        "update" => cmd_update(&args[2..]),
-        "list" => cmd_list(),
-        "run" => cmd_run(&args[2..]),
-        "debug" => cmd_debug(&args[2..]),
-        "clean" => cmd_clean(),
-        "build" => cmd_build(&args[2..]),
-        "help" | "--help" => {
-            print_help();
-            Ok(())
-        }
-        "version" | "--version" => {
-            println!("Grape version: 0.2.0, binding with Gobol 0.2.0");
-            Ok(())
-        }
-        _ => Err(GrapeError::NotFound(format!(
-            "Unknown command: {}",
-            args[1]
-        ))),
-    }
-}
-
-fn print_help() {
-    println!("Grape - Package Manager for Gobol");
-    println!();
-    println!("Usage:");
-    println!("  grape init                  Initialize a new Gobol project");
-    println!("  grape add <dep>             Add a dependency (format: user/repo@tag)");
-    println!("  grape add <dep> --optional  Add as optional dependency");
-    println!("  grape remove <name>         Remove a dependency");
-    println!("  grape update [name]         Update dependencies (use --latest for newest tag)");
-    println!("  grape list                  List all dependencies");
-    println!("  grape run [--verbose]       Build and run the Gobol program");
-    println!("  grape debug [-b <line,...>]  Debug interactively; set source breakpoints");
-    println!("                              Commands: c continue, s step, b/d <line>, q quit");
-    println!("  grape build [-o <file>] [--release]  Compile to native binary");
-    println!("  grape clean                 Clean build artifacts and cached packages");
-    println!("  grape version               Show the version");
-    println!("  grape help                  Show this help message");
-    println!();
-    println!("Examples:");
-    println!("  grape add gobol-org/math@0.1.0");
-    println!("  grape add gobol-org/test@0.2.0 --optional");
-    println!("  grape remove math");
-    println!("  grape update --latest");
-    println!("  grape build --release -o myapp");
 }
 
 // ============ 命令实现 ============
@@ -347,22 +446,8 @@ func main() {
     Ok(())
 }
 
-fn cmd_add(deps: &[String]) -> Result<()> {
-    if deps.is_empty() {
-        return Err(GrapeError::InvalidDependency(
-            "No dependency specified. Usage: grape add <user/repo@tag>".to_string(),
-        ));
-    }
-
+fn cmd_add(deps: &[String], optional: bool) -> Result<()> {
     let mut config = read_grape_toml()?;
-    let is_optional = deps.iter().any(|a| a == "--optional");
-    let deps: Vec<&String> = deps.iter().filter(|d| !d.starts_with('-')).collect();
-
-    if deps.is_empty() {
-        return Err(GrapeError::InvalidDependency(
-            "No dependency specified. Usage: grape add <user/repo@tag>".to_string(),
-        ));
-    }
 
     for dep in deps {
         println!(" Adding dependency: {}", dep);
@@ -395,7 +480,7 @@ fn cmd_add(deps: &[String]) -> Result<()> {
         let spec = DependencySpec {
             repo: repo.to_string(),
             tag: tag.to_string(),
-            optional: if is_optional { Some(true) } else { None },
+            optional: if optional { Some(true) } else { None },
         };
 
         if !tag_exists_remote(&spec) {
@@ -429,16 +514,10 @@ fn cmd_add(deps: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn cmd_remove(deps: &[String]) -> Result<()> {
-    if deps.is_empty() {
-        return Err(GrapeError::InvalidDependency(
-            "No dependency specified. Usage: grape remove <name>".to_string(),
-        ));
-    }
-
+fn cmd_remove(names: &[String]) -> Result<()> {
     let mut config = read_grape_toml()?;
 
-    for dep in deps {
+    for dep in names {
         if config.dependencies.remove(dep).is_some() {
             println!(" Removed dependency: {}", dep);
 
@@ -464,10 +543,8 @@ fn cmd_remove(deps: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn cmd_update(args: &[String]) -> Result<()> {
+fn cmd_update(name: Option<&str>, use_latest: bool) -> Result<()> {
     let mut config = read_grape_toml()?;
-    let use_latest = args.iter().any(|a| a == "--latest");
-    let specific_dep = args.iter().find(|a| !a.starts_with('-'));
 
     if use_latest {
         println!(" Fetching latest tags from GitHub...");
@@ -475,9 +552,9 @@ fn cmd_update(args: &[String]) -> Result<()> {
         println!(" Updating dependencies...");
     }
 
-    let deps_to_update: Vec<(String, DependencySpec)> = if let Some(name) = specific_dep {
+    let deps_to_update: Vec<(String, DependencySpec)> = if let Some(name) = name {
         if let Some(spec) = config.dependencies.get(name).cloned() {
-            vec![(name.clone(), spec)]
+            vec![(name.to_string(), spec)]
         } else {
             return Err(GrapeError::NotFound(format!(
                 "Dependency '{}' not found",
@@ -575,123 +652,27 @@ fn cmd_list() -> Result<()> {
 
 // ============ cmd_run — build + optionally execute ============
 
-fn cmd_run(args: &[String]) -> Result<()> {
+fn cmd_run(args: &BuildArgs) -> Result<()> {
     // run => compile + execute.
     build_project(args, false)
 }
 
-fn cmd_debug(args: &[String]) -> Result<()> {
-    let debug_args = with_debug_profile(args);
+fn cmd_debug(args: &BuildArgs) -> Result<()> {
+    // The debug profile always instruments for the interactive debugger, and
+    // defaults to a debug build unless `--release` was given explicitly.
+    let mut debug_args = args.clone();
+    debug_args.debugger = true;
+    if !debug_args.release {
+        debug_args.debug = true;
+    }
     build_project(&debug_args, false)
-}
-
-fn with_debug_profile(args: &[String]) -> Vec<String> {
-    let mut debug_args = args.to_vec();
-    let insert_at = debug_args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(debug_args.len());
-    debug_args.insert(insert_at, "--debug".to_string());
-    debug_args.insert(insert_at + 1, "--debugger".to_string());
-    debug_args
 }
 
 // ============ cmd_build — independent build command ============
 
-fn cmd_build(args: &[String]) -> Result<()> {
+fn cmd_build(args: &BuildArgs) -> Result<()> {
     // build only, never execute.
     build_project(args, true)
-}
-
-/// Build options parsed from the `grape run`/`grape build` CLI, BEFORE merging
-/// with the `[build]` section of `grape.toml`. `program_args` captures the
-/// tokens after a `--` separator (passed to the target program on run).
-#[derive(Default)]
-struct BuildCli {
-    verbose: bool,
-    no_check: bool,
-    release: bool,
-    out: Option<String>,
-    target: Option<String>,
-    entry_point: Option<String>,
-    link_script: Option<String>,
-    no_std: bool,
-    no_gc: bool,
-    no_main: bool,
-    debugger: bool,
-    breakpoints: Vec<String>,
-    /// Optimization level from `-O0`/`-O1`/`-O2` CLI flags.
-    opt_level: Option<usize>,
-    program_args: Vec<String>,
-}
-
-fn parse_build_cli(args: &[String]) -> BuildCli {
-    let mut cli = BuildCli::default();
-    let mut i = 0;
-    let mut after_dd = false; // past `--`
-    while i < args.len() {
-        let a = &args[i];
-        if after_dd {
-            cli.program_args.push(a.clone());
-            i += 1;
-            continue;
-        }
-        // `-O0` / `-O1` / `-O2` optimization levels.
-        if let Some(digits) = a.strip_prefix("-O")
-            && !digits.is_empty() {
-                cli.opt_level = digits.parse::<usize>().ok();
-                i += 1;
-                continue;
-            }
-        match a.as_str() {
-            "--" => after_dd = true,
-            "--verbose" | "-v" => cli.verbose = true,
-            "--no-check" => cli.no_check = true,
-            "--release" => cli.release = true,
-            "--debug" => cli.release = false,
-            "-o" | "--output" => {
-                if let Some(v) = args.get(i + 1) {
-                    cli.out = Some(v.clone());
-                    i += 1;
-                }
-            }
-            "--target" => {
-                if let Some(v) = args.get(i + 1) {
-                    cli.target = Some(v.clone());
-                    i += 1;
-                }
-            }
-            "--entry-point" => {
-                if let Some(v) = args.get(i + 1) {
-                    cli.entry_point = Some(v.clone());
-                    i += 1;
-                }
-            }
-            "--link-script" => {
-                if let Some(v) = args.get(i + 1) {
-                    cli.link_script = Some(v.clone());
-                    i += 1;
-                }
-            }
-            "--no-std" => cli.no_std = true,
-            "--no-gc" => cli.no_gc = true,
-            "--no-main" => cli.no_main = true,
-            "--debugger" => cli.debugger = true,
-            "--break" | "--breakpoint" | "-b" => {
-                if let Some(value) = args.get(i + 1) {
-                    cli.breakpoints.push(value.clone());
-                    i += 1;
-                } else {
-                    cli.breakpoints.push(String::new());
-                }
-            }
-            // `grape run --release` etc. handled above; unknown flags are
-            // silently ignored here (gobol may know about them later).
-            _ => {}
-        }
-        i += 1;
-    }
-    cli
 }
 
 /// Shared build logic used by both `grape run` and `grape build`.
@@ -701,7 +682,7 @@ fn parse_build_cli(args: &[String]) -> BuildCli {
 /// Merges the `[build]` section of `grape.toml` with CLI overrides (CLI wins),
 /// translates the result into `gobol` flags, builds, and — for `grape run` —
 /// executes the result (directly on the host, or via QEMU for cross targets).
-fn build_project(args: &[String], compile_only: bool) -> Result<()> {
+fn build_project(args: &BuildArgs, compile_only: bool) -> Result<()> {
     let stage_count = if compile_only { 4 } else { 5 };
     if !Path::new(GRAPE_TOML).exists() {
         return Err(GrapeError::NotFound(
@@ -711,31 +692,41 @@ fn build_project(args: &[String], compile_only: bool) -> Result<()> {
 
     println!("[1/{stage_count}] Checking project configuration");
     let config = read_grape_toml()?;
-    let cli = parse_build_cli(args);
+    let cli = args;
     let breakpoints = normalize_breakpoints(&cli.breakpoints)?;
 
     // Merge the manifest's optional [build] section with CLI overrides.
     let build_cfg = config.build.clone().unwrap_or_default();
 
+    // Build mode: `--debug` is the default; `--release` switches to the
+    // optimized profile. clap's overrides_with makes the later of the two
+    // flags win, matching the old hand-rolled parser's last-wins rule.
+    let release = match (cli.release, cli.debug) {
+        (true, false) => true,
+        (_, _) => false,
+    };
+
     // Validate optimization levels up front: CLI -O and the [optimize]
     // section must be 0–2.
     if let Some(lvl) = cli.opt_level
-        && lvl > 2 {
-            return Err(GrapeError::BadConfig(format!(
-                "invalid optimization level {} (must be 0, 1, or 2)",
-                lvl
-            )));
-        }
+        && lvl > 2
+    {
+        return Err(GrapeError::BadConfig(format!(
+            "invalid optimization level {} (must be 0, 1, or 2)",
+            lvl
+        )));
+    }
     if let Some(opt) = &config.optimize
-        && let Err(e) = opt.validate() {
-            return Err(GrapeError::BadConfig(format!("[optimize] {}", e)));
-        }
+        && let Err(e) = opt.validate()
+    {
+        return Err(GrapeError::BadConfig(format!("[optimize] {}", e)));
+    }
 
     let resolved = build_cfg.resolve(
         cli.target.as_deref(),
         cli.entry_point.as_deref(),
         cli.link_script.as_deref(),
-        cli.release,
+        release,
         cli.no_std,
         cli.no_gc,
         cli.opt_level,
@@ -780,9 +771,10 @@ fn build_project(args: &[String], compile_only: bool) -> Result<()> {
     // Always include the std library path so that `import std` resolves
     // correctly regardless of where the project lives.
     if let Some(std_path) = find_std_path()
-        && !lib_paths.contains(&std_path) {
-            lib_paths.push(std_path);
-        }
+        && !lib_paths.contains(&std_path)
+    {
+        lib_paths.push(std_path);
+    }
 
     if cli.verbose {
         println!("Project: {}", config.project.name);
@@ -822,12 +814,13 @@ fn build_project(args: &[String], compile_only: bool) -> Result<()> {
     let toolchain =
         gobol::toolchain::detect_for_target(&target_triple).map_err(GrapeError::CommandFailed)?;
     if let Some(tc) = &toolchain
-        && cli.verbose {
-            println!(
-                "Toolchain: {:?} (extra link arg: {})",
-                tc.kind, tc.winsock_lib
-            );
-        }
+        && cli.verbose
+    {
+        println!(
+            "Toolchain: {:?} (extra link arg: {})",
+            tc.kind, tc.winsock_lib
+        );
+    }
 
     // Invoke gobol, translating the resolved build options into flags.
     let mut cmd = process::Command::new("gobol");
@@ -1149,16 +1142,17 @@ fn update_lock_file(config: &GrapeToml) -> Result<()> {
     for (name, spec) in &config.dependencies {
         let local_path = spec.local_path();
         if local_path.exists()
-            && let Ok(commit) = get_current_commit(&local_path) {
-                lock.packages.insert(
-                    name.clone(),
-                    LockedPackage {
-                        repo: spec.repo.clone(),
-                        tag: spec.tag.clone(),
-                        commit,
-                    },
-                );
-            }
+            && let Ok(commit) = get_current_commit(&local_path)
+        {
+            lock.packages.insert(
+                name.clone(),
+                LockedPackage {
+                    repo: spec.repo.clone(),
+                    tag: spec.tag.clone(),
+                    commit,
+                },
+            );
+        }
     }
 
     save_lock_file(&lock)
@@ -1169,13 +1163,14 @@ fn verify_lock_file(config: &GrapeToml) -> Result<()> {
 
     for (name, spec) in &config.dependencies {
         if let Some(locked) = lock.packages.get(name)
-            && locked.tag != spec.tag {
-                println!(
-                    " Warning: {} version mismatch (grape.toml: {}, grape.lock: {})",
-                    name, spec.tag, locked.tag
-                );
-                println!("  Run 'grape update' to sync");
-            }
+            && locked.tag != spec.tag
+        {
+            println!(
+                " Warning: {} version mismatch (grape.toml: {}, grape.lock: {})",
+                name, spec.tag, locked.tag
+            );
+            println!("  Run 'grape update' to sync");
+        }
     }
 
     Ok(())
@@ -1210,9 +1205,10 @@ fn resolve_dependencies(
         // Materialise into lib/<name>/
         let lib_dest = spec.lib_material_path();
         if !lib_dest.exists()
-            && let Err(e) = fs::create_dir_all(&lib_dest) {
-                eprintln!("Warning: could not create {}: {}", lib_dest.display(), e);
-            }
+            && let Err(e) = fs::create_dir_all(&lib_dest)
+        {
+            eprintln!("Warning: could not create {}: {}", lib_dest.display(), e);
+        }
 
         // Recurse into sub-package
         let sub_toml = cache_path.join(GRAPE_TOML);
@@ -1412,29 +1408,30 @@ fn find_std_path() -> Option<PathBuf> {
 
         // 2. Relative to the grape executable
         if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent() {
-                if let Some(parent) = dir.parent() {
-                    // Installed libraries live in ~/.gobol/lib/std.
-                    let lib = parent.join("lib");
-                    if lib.join("std").exists() {
-                        v.push(lib);
-                    }
-                    // Keep the old ~/.gobol/std layout as a fallback.
-                    if parent.join("std").exists() {
-                        v.push(parent.to_path_buf());
-                    }
+            && let Some(dir) = exe.parent()
+        {
+            if let Some(parent) = dir.parent() {
+                // Installed libraries live in ~/.gobol/lib/std.
+                let lib = parent.join("lib");
+                if lib.join("std").exists() {
+                    v.push(lib);
                 }
-
-                // target/debug/ → project_root/  (std/ is at project root)
-                let p = dir
-                    .parent()
-                    .and_then(|d| d.parent())
-                    .filter(|d| d.join("std").exists())
-                    .map(|d| d.to_path_buf());
-                if let Some(p) = p {
-                    v.push(p);
+                // Keep the old ~/.gobol/std layout as a fallback.
+                if parent.join("std").exists() {
+                    v.push(parent.to_path_buf());
                 }
             }
+
+            // target/debug/ → project_root/  (std/ is at project root)
+            let p = dir
+                .parent()
+                .and_then(|d| d.parent())
+                .filter(|d| d.join("std").exists())
+                .map(|d| d.to_path_buf());
+            if let Some(p) = p {
+                v.push(p);
+            }
+        }
 
         // 3. Relative to current working directory
         if let Ok(cwd) = std::env::current_dir() {
@@ -1445,9 +1442,10 @@ fn find_std_path() -> Option<PathBuf> {
                 v.push(cwd.join("lib"));
             }
             if let Some(parent) = cwd.parent()
-                && parent.join("std").exists() {
-                    v.push(parent.to_path_buf());
-                }
+                && parent.join("std").exists()
+            {
+                v.push(parent.to_path_buf());
+            }
         }
 
         v

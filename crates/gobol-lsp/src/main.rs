@@ -154,8 +154,6 @@ struct SymbolEntry {
 struct FuncSignature {
     name: String,
     is_static: bool,
-    /// Generic type parameters declared on the callable.
-    generic_params: Vec<String>,
     /// Parameter names in declaration order (e.g. `["x", "y"]`).
     param_names: Vec<String>,
     /// Declared types of each parameter, parallel to `param_names`.
@@ -166,6 +164,32 @@ struct FuncSignature {
     return_type: Option<String>,
     /// Doc comment above the function declaration.
     doc: Option<String>,
+}
+
+/// The scope a declaration belongs to, from the most to the least specific.
+/// Symbol resolution walks these in order, so that a local always hides a
+/// same-named global, and a global a same-named `impl` method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SymScope {
+    /// A variable or parameter, visible only inside the block declaring it.
+    Local,
+    /// Module scope: top-level `func`, `struct`, `enum`, `trait`, type
+    /// aliases, extern functions and imports.
+    Global,
+    /// A `func` / `static func` declared in an `impl` block.
+    Method,
+}
+
+/// How the identifier under the cursor is written, which decides what it
+/// can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReferenceKind {
+    /// A bare `index`, which may name a local.
+    Bare,
+    /// A member access `self.index`, which can only name a member.
+    Member,
+    /// A qualified path `Vec::index`, which never names a local.
+    Qualified,
 }
 
 // ==================== Document State ====================
@@ -192,28 +216,6 @@ impl DocState {
             t.line == target_line
                 && target_col >= t.col
                 && target_col < t.col + t.value.len() as i32
-        })
-    }
-
-    /// Find the symbol definition for a given identifier name.
-    /// Prefers definitions (Function/Struct/Variable/Enum/etc.) over references.
-    fn find_definition(&self, name: &str) -> Option<&SymbolEntry> {
-        self.symbols.iter().find(|s| {
-            s.name == name
-                && matches!(
-                    s.kind,
-                    SymKind::Function
-                        | SymKind::Method
-                        | SymKind::Struct
-                        | SymKind::Enum
-                        | SymKind::EnumVariant
-                        | SymKind::Variable
-                        | SymKind::Parameter
-                        | SymKind::Trait
-                        | SymKind::TypeAlias
-                        | SymKind::ExternFn
-                        | SymKind::StaticFunc
-                )
         })
     }
 
@@ -371,11 +373,169 @@ impl DocState {
         best.map(|(_, path)| path).unwrap_or(direct)
     }
 
-    fn find_definition_at(&self, name: &str, line: u32, character: u32) -> Option<&SymbolEntry> {
-        self.symbols.iter().filter(|s| s.name == name).find(|s| {
-            !matches!(s.kind, SymKind::Variable | SymKind::Parameter)
-                || self.local_visible_at(s, line, character)
+    /// Index of a token (found with [`Self::token_at`]) in the token stream,
+    /// so that its neighbours can be inspected.
+    fn token_index_of(&self, token: &Token) -> Option<usize> {
+        self.tokens
+            .iter()
+            .position(|candidate| candidate.line == token.line && candidate.col == token.col)
+    }
+
+    /// How the identifier `token` is written. Only a bare `index` can name a
+    /// local: `self.index` is a member access and `Vec::index` a path.
+    fn reference_kind(&self, token: &Token) -> ReferenceKind {
+        let previous = self
+            .token_index_of(token)
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| self.tokens.get(index));
+        match previous.map(|token| token.value.as_str()) {
+            Some(".") => ReferenceKind::Member,
+            Some("::") => ReferenceKind::Qualified,
+            _ => ReferenceKind::Bare,
+        }
+    }
+
+    /// The member of `Qualifier::name` declared in this document — a method,
+    /// static function or enum variant under the qualifier's type.
+    fn qualified_member_of(&self, token: &Token) -> Option<&SymbolEntry> {
+        let qualifier = self
+            .token_index_of(token)
+            .and_then(|index| index.checked_sub(2))
+            .and_then(|index| self.tokens.get(index))
+            .filter(|token| token.r#type == TokenType::Identifier)?;
+        self.symbols.iter().find(|symbol| {
+            symbol.name == token.value && symbol.parent.as_deref() == Some(qualifier.value.as_str())
         })
+    }
+
+    /// The scope a declaration belongs to, i.e. the tier it is resolved in.
+    fn scope_of(&self, symbol: &SymbolEntry) -> SymScope {
+        match symbol.kind {
+            SymKind::Variable | SymKind::Parameter => SymScope::Local,
+            SymKind::Method => SymScope::Method,
+            // An `impl` method is indexed twice, as a plain `Function` /
+            // `StaticFunc` and as a `Method`; recognise the former by the
+            // block it is declared in.
+            SymKind::Function | SymKind::StaticFunc if self.is_in_impl_block(symbol) => {
+                SymScope::Method
+            }
+            _ => SymScope::Global,
+        }
+    }
+
+    /// Whether a declaration sits inside an `impl ... {` block.
+    fn is_in_impl_block(&self, symbol: &SymbolEntry) -> bool {
+        let Some(&block_open) = self.scope_path_at(symbol.line, symbol.col).first() else {
+            return false;
+        };
+        // The outermost enclosing block was opened by `impl`; scan back over
+        // its `impl<...> Trait for Type` header, which holds no other block.
+        self.tokens[..block_open]
+            .iter()
+            .rev()
+            .take_while(|token| !matches!(token.value.as_str(), ";" | "{" | "}"))
+            .any(|token| token.r#type == TokenType::Keyword && token.value == "impl")
+    }
+
+    /// The first symbol called `name` that is declared in `scope`.
+    fn symbol_named_in(&self, name: &str, scope: SymScope) -> Option<&SymbolEntry> {
+        self.symbols
+            .iter()
+            .find(|symbol| symbol.name == name && self.scope_of(symbol) == scope)
+    }
+
+    /// The symbols declared by `token` itself, i.e. the index entries sitting
+    /// at its position.
+    fn symbols_declared_at(&self, token: &Token) -> impl Iterator<Item = &SymbolEntry> + '_ {
+        let line = token.line;
+        let col = token.col;
+        self.symbols
+            .iter()
+            .filter(move |symbol| symbol.line == line && symbol.col == col)
+    }
+
+    /// The symbol declared by `token` itself, when the cursor is on a
+    /// declaration. The index holds an `impl` method twice; prefer the entry
+    /// that knows the type the method belongs to.
+    fn declaration_at(&self, token: &Token) -> Option<&SymbolEntry> {
+        self.symbols_declared_at(token)
+            .find(|symbol| symbol.parent.is_some())
+            .or_else(|| self.symbols_declared_at(token).next())
+    }
+
+    /// The local (variable or parameter) that a reference to `token` resolves
+    /// to: the visible one declared in the innermost block or, within one
+    /// block, the latest declaration before the reference.
+    fn visible_local_named(&self, token: &Token) -> Option<&SymbolEntry> {
+        let line = (token.line as u32).saturating_sub(1);
+        let character = token.col.max(0) as u32;
+        self.symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.name == token.value
+                    && matches!(symbol.kind, SymKind::Variable | SymKind::Parameter)
+            })
+            .filter(|symbol| self.local_visible_at(symbol, line, character))
+            .map(|symbol| (symbol, self.scope_path_for_symbol(symbol).len()))
+            .max_by_key(|&(symbol, depth)| (depth, symbol.line, symbol.col))
+            .map(|(symbol, _)| symbol)
+    }
+
+    /// Resolve the identifier `token` to the declaration it refers to from
+    /// that position, most specific scope first:
+    ///
+    /// 1. the declaration under the cursor itself — hovering `index` where it
+    ///    is declared must not resolve to a same-named method;
+    /// 2. the nearest visible variable or parameter, for a bare identifier
+    ///    only, since `self.index` and `Vec::index` cannot name a local;
+    /// 3. the module scope: top-level `func`, `struct`, `enum`, ...;
+    /// 4. the methods declared in `impl` blocks.
+    fn resolve_symbol(&self, token: &Token) -> Option<&SymbolEntry> {
+        if let Some(declaration) = self.declaration_at(token) {
+            return Some(declaration);
+        }
+
+        let name = token.value.as_str();
+        let (first, second) = match self.reference_kind(token) {
+            ReferenceKind::Bare => {
+                if let Some(local) = self.visible_local_named(token) {
+                    return Some(local);
+                }
+                (SymScope::Global, SymScope::Method)
+            }
+            // `self.index` can only name a member, so let `impl` blocks win.
+            ReferenceKind::Member => (SymScope::Method, SymScope::Global),
+            ReferenceKind::Qualified => {
+                // `Vec::index` names the member under `Vec` when one exists;
+                // otherwise the path qualifies a module (e.g. `math::abs`).
+                if let Some(member) = self.qualified_member_of(token) {
+                    return Some(member);
+                }
+                (SymScope::Global, SymScope::Method)
+            }
+        };
+        self.symbol_named_in(name, first)
+            .or_else(|| self.symbol_named_in(name, second))
+    }
+
+    /// The parsed signature of a callable declared in this document.
+    /// Signatures are keyed by bare name, so only callable kinds get one: a
+    /// variable or parameter that merely shares a function's name must not
+    /// pick up that function's parameter list.
+    fn signature_of(&self, symbol: &SymbolEntry) -> Option<&FuncSignature> {
+        match symbol.kind {
+            SymKind::Function | SymKind::Method | SymKind::StaticFunc | SymKind::ExternFn => {
+                self.signatures.get(&symbol.name)
+            }
+            SymKind::Struct
+            | SymKind::Enum
+            | SymKind::EnumVariant
+            | SymKind::Variable
+            | SymKind::Parameter
+            | SymKind::Trait
+            | SymKind::Import
+            | SymKind::TypeAlias => None,
+        }
     }
 
     /// Find the brace depth where the cursor currently sits, and the local
@@ -473,6 +633,119 @@ fn symbol_semantic(kind: &SymKind) -> (u32, u32) {
         SymKind::ExternFn => (type_index(SemanticTokenType::FUNCTION), MOD_DECLARATION),
         SymKind::TypeAlias => (type_index(SemanticTokenType::TYPE), MOD_DECLARATION),
     }
+}
+
+fn semantic_scope_path_at(tokens: &[Token], line: i32, col: i32) -> Vec<usize> {
+    let mut path = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let before = token.line < line || (token.line == line && token.col <= col);
+        if !before {
+            break;
+        }
+        if token.value == "{" {
+            path.push(index);
+        } else if token.value == "}" {
+            path.pop();
+        }
+    }
+    path
+}
+
+fn semantic_scope_path_for_symbol(tokens: &[Token], symbol: &SymbolEntry) -> Vec<usize> {
+    let direct = semantic_scope_path_at(tokens, symbol.line, symbol.col);
+    if symbol.kind != SymKind::Parameter {
+        return direct;
+    }
+
+    let Some(parameter_index) = tokens
+        .iter()
+        .position(|token| token.line == symbol.line && token.col == symbol.col)
+    else {
+        return direct;
+    };
+
+    for (function_index, token) in tokens.iter().enumerate().take(parameter_index) {
+        if token.value != "func" {
+            continue;
+        }
+
+        let mut open_paren = function_index + 1;
+        while open_paren < parameter_index
+            && tokens[open_paren].value != "("
+            && !matches!(tokens[open_paren].value.as_str(), "{" | "}" | ";")
+        {
+            open_paren += 1;
+        }
+        if open_paren >= parameter_index || tokens[open_paren].value != "(" {
+            continue;
+        }
+
+        let mut depth = 1i32;
+        let mut close_paren = open_paren + 1;
+        while close_paren < tokens.len() && depth > 0 {
+            match tokens[close_paren].value.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            close_paren += 1;
+        }
+        if depth != 0 || parameter_index <= open_paren || parameter_index >= close_paren - 1 {
+            continue;
+        }
+
+        let mut body_open = close_paren;
+        while body_open < tokens.len()
+            && !matches!(tokens[body_open].value.as_str(), "{" | ";" | "}")
+        {
+            body_open += 1;
+        }
+        if body_open < tokens.len() && tokens[body_open].value == "{" {
+            let body = &tokens[body_open];
+            return semantic_scope_path_at(tokens, body.line, body.col + 1);
+        }
+    }
+    direct
+}
+
+fn local_reference_positions(
+    tokens: &[Token],
+    symbols: &[SymbolEntry],
+) -> std::collections::HashSet<(i32, i32)> {
+    let mut positions = std::collections::HashSet::new();
+    let mut scopes = Vec::with_capacity(tokens.len());
+    let mut scope = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.value == "{" {
+            scope.push(index);
+        } else if token.value == "}" {
+            scope.pop();
+        }
+        scopes.push(scope.clone());
+    }
+
+    for symbol in symbols
+        .iter()
+        .filter(|symbol| matches!(symbol.kind, SymKind::Variable | SymKind::Parameter))
+    {
+        let symbol_scope = semantic_scope_path_for_symbol(tokens, symbol);
+        for (token, token_scope) in tokens.iter().zip(&scopes) {
+            if token.r#type != TokenType::Identifier
+                || token.value != symbol.name
+                || !(symbol.line < token.line
+                    || (symbol.line == token.line && symbol.col < token.col))
+                || symbol_scope.len() > token_scope.len()
+                || !symbol_scope
+                    .iter()
+                    .zip(token_scope)
+                    .all(|(symbol, token)| symbol == token)
+            {
+                continue;
+            }
+            positions.insert((token.line, token.col));
+        }
+    }
+    positions
 }
 
 // Modifier bits correspond to indices in SEMANTIC_MODIFIERS.
@@ -633,6 +906,7 @@ fn classify_ident(
     i: usize,
     symbols: &[SymbolEntry],
     ns_set: &std::collections::HashSet<(i32, i32)>,
+    local_refs: &std::collections::HashSet<(i32, i32)>,
 ) -> (u32, u32) {
     let t = &tokens[i];
     if t.value == "lambda" {
@@ -662,6 +936,9 @@ fn classify_ident(
     if is_capitalized(&t.value) {
         return (type_index(SemanticTokenType::TYPE), 0);
     }
+    if local_refs.contains(&(t.line, t.col)) {
+        return (type_index(SemanticTokenType::VARIABLE), 0);
+    }
     // A function can be passed as a value (for example in
     // `[(str, func(): bool)]`), so it is not necessarily followed by `(`.
     // Resolve known declarations before falling back to variable highlighting.
@@ -687,6 +964,7 @@ fn classify_ident(
 /// Build delta-encoded semantic tokens from the lexer token stream.
 fn build_semantic_tokens(tokens: &[Token], symbols: &[SymbolEntry]) -> Vec<SemanticToken> {
     let ns_set = import_module_token_positions(tokens);
+    let local_refs = local_reference_positions(tokens, symbols);
     let mut out: Vec<SemanticToken> = Vec::new();
     let mut prev_line: u32 = 0;
     let mut prev_start: u32 = 0;
@@ -800,7 +1078,14 @@ fn build_semantic_tokens(tokens: &[Token], symbols: &[SymbolEntry]) -> Vec<Seman
                             TokenType::String => Some(type_index(SemanticTokenType::STRING)),
                             TokenType::Operator => Some(type_index(SemanticTokenType::OPERATOR)),
                             TokenType::Identifier => Some(
-                                classify_ident(&expression_tokens, i, symbols, &empty_namespaces).0,
+                                classify_ident(
+                                    &expression_tokens,
+                                    i,
+                                    symbols,
+                                    &empty_namespaces,
+                                    &local_refs,
+                                )
+                                .0,
                             ),
                             TokenType::FormatString
                             | TokenType::Unknown
@@ -833,7 +1118,7 @@ fn build_semantic_tokens(tokens: &[Token], symbols: &[SymbolEntry]) -> Vec<Seman
                 continue; // for-loop advances `i`
             }
             TokenType::Operator => (type_index(SemanticTokenType::OPERATOR), 0),
-            TokenType::Identifier => classify_ident(tokens, i, symbols, &ns_set),
+            TokenType::Identifier => classify_ident(tokens, i, symbols, &ns_set, &local_refs),
             TokenType::Unknown | TokenType::EndOfLine | TokenType::EndOfFile => continue,
         };
 
@@ -1520,48 +1805,6 @@ fn scan_extern_block(tokens: &[Token], extern_idx: usize, symbols: &mut Vec<Symb
     }
 }
 
-fn format_type_tokens(tokens: &[Token]) -> Option<String> {
-    let mut formatted = String::new();
-    let mut previous: Option<&str> = None;
-    for token in tokens {
-        if matches!(token.r#type, TokenType::EndOfLine | TokenType::EndOfFile) {
-            continue;
-        }
-        let current = token.value.as_str();
-        if current.is_empty() {
-            continue;
-        }
-        if let Some(previous) = previous {
-            let closes_or_separates = matches!(
-                current,
-                "<" | ">" | "," | "]" | ")" | "?" | "::" | ":" | "[" | "*" | "&"
-            );
-            let follows_prefix = matches!(previous, "<" | "[" | "(" | "::" | "*" | "&");
-            let needs_space = if matches!(previous, "," | ":") {
-                true
-            } else if closes_or_separates || follows_prefix {
-                false
-            } else {
-                let previous_word = previous
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                let current_word = current
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                previous_word && current_word
-            };
-            if needs_space {
-                formatted.push(' ');
-            }
-        }
-        formatted.push_str(current);
-        previous = Some(current);
-    }
-    (!formatted.is_empty()).then_some(formatted)
-}
-
 /// Find the return type annotation after `func name(...): Type`.
 fn find_return_type(tokens: &[Token], func_idx: usize) -> Option<String> {
     let mut depth = 0i32;
@@ -1586,25 +1829,36 @@ fn find_return_type(tokens: &[Token], func_idx: usize) -> Option<String> {
     j += 1;
     if j < tokens.len() && tokens[j].value == ":" {
         j += 1;
-        let start = j;
-        let mut depth = 0i32;
+        let mut type_str = String::new();
+        let mut paren = 0i32;
         while j < tokens.len() {
             let t = &tokens[j];
-            if matches!(t.value.as_str(), "<" | "(" | "[") {
-                depth += 1;
-            } else if matches!(t.value.as_str(), ">" | ")" | "]") {
-                if depth == 0 {
+            if t.value == "(" {
+                paren += 1;
+            }
+            if t.value == ")" {
+                if paren == 0 {
                     break;
                 }
-                depth -= 1;
+                paren -= 1;
             }
-            if depth == 0 && (t.value == "{" || t.value == ";" || t.r#type == TokenType::EndOfLine)
-            {
+            if t.value == "{" || t.value == ";" || t.r#type == TokenType::EndOfLine {
                 break;
             }
+            if !type_str.is_empty()
+                && t.r#type != TokenType::Operator
+                && t.value != "["
+                && t.value != "]"
+            {
+                type_str.push(' ');
+            }
+            type_str.push_str(&t.value);
             j += 1;
         }
-        return format_type_tokens(&tokens[start..j]);
+        let trimmed = type_str.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
     }
     None
 }
@@ -1614,15 +1868,26 @@ fn find_type_alias_rhs(tokens: &[Token], type_idx: usize) -> Option<String> {
     let mut j = type_idx + 2; // skip `type` and name
     if j < tokens.len() && tokens[j].value == "=" {
         j += 1;
-        let start = j;
+        let mut type_str = String::new();
         while j < tokens.len() {
             let t = &tokens[j];
             if t.value == ";" || t.value == "{" || t.r#type == TokenType::EndOfLine {
                 break;
             }
+            if !type_str.is_empty()
+                && t.r#type != TokenType::Operator
+                && t.value != "["
+                && t.value != "]"
+            {
+                type_str.push(' ');
+            }
+            type_str.push_str(&t.value);
             j += 1;
         }
-        return format_type_tokens(&tokens[start..j]);
+        let trimmed = type_str.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
     }
     None
 }
@@ -1633,15 +1898,26 @@ fn find_var_type(tokens: &[Token], var_idx: usize) -> Option<String> {
             let mut j = var_idx + 2;
             if j < tokens.len() && tokens[j].value == ":" {
                 j += 1;
-                let start = j;
+                let mut type_str = String::new();
                 while j < tokens.len() {
                     let t = &tokens[j];
                     if t.value == "=" || t.value == ";" || t.r#type == TokenType::EndOfLine {
                         break;
                     }
+                    if !type_str.is_empty()
+                        && t.r#type != TokenType::Operator
+                        && t.value != "["
+                        && t.value != "]"
+                    {
+                        type_str.push(' ');
+                    }
+                    type_str.push_str(&t.value);
                     j += 1;
                 }
-                return format_type_tokens(&tokens[start..j]);
+                let trimmed = type_str.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
             }
         }
     }
@@ -1660,9 +1936,9 @@ fn extract_parameters(tokens: &[Token], func_idx: usize, symbols: &mut Vec<Symbo
     let mut depth = 0i32;
     while j < tokens.len() {
         let t = &tokens[j];
-        if t.value == "(" || t.value == "[" || t.value == "<" {
+        if t.value == "(" || t.value == "[" {
             depth += 1;
-        } else if t.value == ")" || t.value == "]" || t.value == ">" {
+        } else if t.value == ")" || t.value == "]" {
             if depth == 0 {
                 break;
             }
@@ -1675,31 +1951,33 @@ fn extract_parameters(tokens: &[Token], func_idx: usize, symbols: &mut Vec<Symbo
             }
             if j + 1 < tokens.len() && tokens[j + 1].value == ":" {
                 let mut k = j + 2;
-                let type_start = k;
-                let mut type_depth = 0i32;
+                let mut type_str = String::new();
                 while k < tokens.len() {
                     let tk = &tokens[k];
-                    if matches!(tk.value.as_str(), "<" | "(" | "[") {
-                        type_depth += 1;
-                    } else if matches!(tk.value.as_str(), ">" | ")" | "]") {
-                        if type_depth == 0 {
-                            break;
-                        }
-                        type_depth -= 1;
-                    }
-                    if type_depth == 0 && (tk.value == "," || tk.value == ")") {
+                    if tk.value == "," || tk.value == ")" {
                         break;
                     }
+                    if !type_str.is_empty()
+                        && tk.r#type != TokenType::Operator
+                        && tk.value != "["
+                        && tk.value != "]"
+                    {
+                        type_str.push(' ');
+                    }
+                    type_str.push_str(&tk.value);
                     k += 1;
                 }
-                let type_info = format_type_tokens(&tokens[type_start..k]);
                 symbols.push(SymbolEntry {
                     name: t.value.clone(),
                     kind: SymKind::Parameter,
                     line: t.line,
                     col: t.col,
                     len: t.value.len() as i32,
-                    type_info,
+                    type_info: if type_str.trim().is_empty() {
+                        None
+                    } else {
+                        Some(type_str.trim().to_string())
+                    },
                     parent: None,
                     doc_comment: None,
                     deprecated_msg: None,
@@ -1794,16 +2072,6 @@ fn collect_signatures(
             is_static: cursor.value == "static",
             ..Default::default()
         };
-        let mut generic_idx = func_idx + 2;
-        if tokens.get(generic_idx).map(|token| token.value.as_str()) == Some("<") {
-            generic_idx += 1;
-            while generic_idx < tokens.len() && tokens[generic_idx].value != ">" {
-                if tokens[generic_idx].r#type == TokenType::Identifier {
-                    sig.generic_params.push(tokens[generic_idx].value.clone());
-                }
-                generic_idx += 1;
-            }
-        }
         sig.doc = extract_doc_comment(source, tok.line);
 
         // Parse the parameter list `( ..., ... )`.
@@ -1833,29 +2101,28 @@ fn collect_signatures(
                 let is_param = j + 1 < tokens.len() && tokens[j + 1].value == ":";
                 if is_param {
                     let mut k = j + 2;
-                    let type_start = k;
-                    let mut type_depth = 0i32;
+                    let mut ty = String::new();
                     while k < tokens.len() {
                         let tk = &tokens[k];
-                        if matches!(tk.value.as_str(), "<" | "(" | "[") {
-                            type_depth += 1;
-                        } else if matches!(tk.value.as_str(), ">" | ")" | "]") {
-                            if type_depth == 0 {
-                                break;
-                            }
-                            type_depth -= 1;
-                        }
-                        if type_depth == 0
-                            && (tk.value == ","
-                                || tk.value == ")"
-                                || tk.r#type == TokenType::EndOfLine)
-                        {
+                        if tk.value == "," || tk.value == ")" || tk.r#type == TokenType::EndOfLine {
                             break;
                         }
+                        if !ty.is_empty()
+                            && tk.r#type != TokenType::Operator
+                            && tk.value != "["
+                            && tk.value != "]"
+                        {
+                            ty.push(' ');
+                        }
+                        ty.push_str(&tk.value);
                         k += 1;
                     }
                     let name = t.value.clone();
-                    let ty = format_type_tokens(&tokens[type_start..k]);
+                    let ty = if ty.trim().is_empty() {
+                        None
+                    } else {
+                        Some(ty.trim().to_string())
+                    };
                     let label = match &ty {
                         Some(t) => format!("{}: {}", name, t),
                         None => name.clone(),
@@ -1874,26 +2141,36 @@ fn collect_signatures(
         let mut j2 = j + 1; // skip `)`
         if j2 < tokens.len() && tokens[j2].value == ":" {
             j2 += 1;
-            let type_start = j2;
-            let mut type_depth = 0i32;
+            let mut rt = String::new();
+            let mut paren = 0i32;
             while j2 < tokens.len() {
                 let t = &tokens[j2];
-                if matches!(t.value.as_str(), "<" | "(" | "[") {
-                    type_depth += 1;
-                } else if matches!(t.value.as_str(), ">" | ")" | "]") {
-                    if type_depth == 0 {
+                if t.value == "(" {
+                    paren += 1;
+                }
+                if t.value == ")" {
+                    if paren == 0 {
                         break;
                     }
-                    type_depth -= 1;
+                    paren -= 1;
                 }
-                if type_depth == 0
-                    && (t.value == "{" || t.value == ";" || t.r#type == TokenType::EndOfLine)
-                {
+                if t.value == "{" || t.value == ";" || t.r#type == TokenType::EndOfLine {
                     break;
                 }
+                if !rt.is_empty()
+                    && t.r#type != TokenType::Operator
+                    && t.value != "["
+                    && t.value != "]"
+                {
+                    rt.push(' ');
+                }
+                rt.push_str(&t.value);
                 j2 += 1;
             }
-            sig.return_type = format_type_tokens(&tokens[type_start..j2]);
+            let rt = rt.trim().to_string();
+            if !rt.is_empty() {
+                sig.return_type = Some(rt);
+            }
         }
 
         sigs.insert(sig.name.clone(), sig);
@@ -2040,23 +2317,11 @@ fn parameter_documentation(documentation: Option<&str>, parameter: &str) -> Opti
     None
 }
 
-fn signature_display_name(signature: &FuncSignature) -> String {
-    if signature.generic_params.is_empty() {
-        signature.name.clone()
-    } else {
-        format!(
-            "{}<{}>",
-            signature.name,
-            signature.generic_params.join(", ")
-        )
-    }
-}
-
 /// Build signature help with a complete declaration and parameter-specific
 /// active ranges and documentation.
 fn signature_help_for(sig: &FuncSignature, active_param: u32) -> SignatureHelp {
     let prefix = if sig.is_static { "static func" } else { "func" };
-    let mut label = format!("{} {}(", prefix, signature_display_name(sig));
+    let mut label = format!("{} {}(", prefix, sig.name);
     let mut parameters = Vec::with_capacity(sig.param_labels.len());
     for (index, parameter) in sig.param_labels.iter().enumerate() {
         if index > 0 {
@@ -2122,17 +2387,14 @@ fn hover_declaration(
             let params = signature
                 .map(|sig| sig.param_labels.join(", "))
                 .unwrap_or_default();
-            let name = signature
-                .map(signature_display_name)
-                .unwrap_or_else(|| symbol.name.clone());
             let return_type = signature
                 .and_then(|sig| sig.return_type.as_deref())
                 .or(symbol.type_info.as_deref());
             match return_type {
                 Some(return_type) => {
-                    format!("{} {}({}): {}", prefix, name, params, return_type)
+                    format!("{} {}({}): {}", prefix, symbol.name, params, return_type)
                 }
-                None => format!("{} {}({})", prefix, name, params),
+                None => format!("{} {}({})", prefix, symbol.name, params),
             }
         }
         SymKind::Struct => format!("struct {}", symbol.name),
@@ -2218,6 +2480,36 @@ fn hover_type_info(
     infer_expr_type(&state.tokens, expression_idx, state, lsp, uri)
 }
 
+/// Hover text for a symbol declared in the document itself.
+fn render_symbol_hover(
+    symbol: &SymbolEntry,
+    state: &DocState,
+    lsp: Option<&GobolLsp>,
+    uri: Option<&str>,
+) -> String {
+    // Only callables carry a signature, so a local never renders the
+    // parameter list of a function that happens to share its name.
+    let signature = state.signature_of(symbol);
+    let type_info = hover_type_info(symbol, state, lsp, uri);
+    let declaration = hover_declaration(symbol, state, signature, type_info.as_deref());
+    let context = symbol.parent.as_deref().map(|parent| {
+        if symbol.kind == SymKind::EnumVariant {
+            format!("Variant of {}", parent)
+        } else {
+            format!("Member of {}", parent)
+        }
+    });
+    render_hover_markdown(
+        symbol.kind.label(),
+        &declaration,
+        context.as_deref(),
+        signature,
+        type_info.as_deref(),
+        symbol.doc_comment.as_deref(),
+        symbol.deprecated_msg.as_deref(),
+    )
+}
+
 fn imported_hover_declaration(
     kind: &str,
     name: &str,
@@ -2234,9 +2526,6 @@ fn imported_hover_declaration(
             let params = signature
                 .map(|sig| sig.param_labels.join(", "))
                 .unwrap_or_default();
-            let name = signature
-                .map(signature_display_name)
-                .unwrap_or_else(|| name.to_string());
             match signature
                 .and_then(|sig| sig.return_type.as_deref())
                 .or(type_info)
@@ -2367,145 +2656,6 @@ fn brace_folding_ranges(tokens: &[Token]) -> Vec<FoldingRange> {
     ranges
 }
 
-fn matching_token(tokens: &[Token], open_idx: usize, open: &str, close: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (index, token) in tokens.iter().enumerate().skip(open_idx) {
-        if token.value == open {
-            depth += 1;
-        } else if token.value == close {
-            depth = depth.checked_sub(1)?;
-            if depth == 0 {
-                return Some(index);
-            }
-        }
-    }
-    None
-}
-
-fn generic_type_parts(ty: &str) -> (String, Vec<String>) {
-    let Some(open) = ty.find('<') else {
-        return (ty.trim().to_string(), Vec::new());
-    };
-    if !ty.ends_with('>') {
-        return (ty.trim().to_string(), Vec::new());
-    }
-
-    let mut args = Vec::new();
-    let mut depth = 0i32;
-    let mut start = open + 1;
-    for (relative_offset, ch) in ty[open + 1..].char_indices() {
-        let offset = open + 1 + relative_offset;
-        match ch {
-            '<' => depth += 1,
-            '>' if depth == 0 => {
-                let arg = ty[start..offset].trim();
-                if !arg.is_empty() {
-                    args.push(arg.to_string());
-                }
-                break;
-            }
-            '>' => depth -= 1,
-            ',' if depth == 0 => {
-                args.push(ty[start..offset].trim().to_string());
-                start = offset + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    (ty[..open].trim().to_string(), args)
-}
-
-fn impl_type_context(tokens: &[Token], func_idx: usize) -> Option<(String, Vec<String>)> {
-    for impl_idx in (0..func_idx)
-        .rev()
-        .filter(|&idx| tokens[idx].value == "impl")
-    {
-        let mut idx = impl_idx + 1;
-        let mut params = Vec::new();
-        if tokens.get(idx).map(|token| token.value.as_str()) == Some("<") {
-            idx += 1;
-            let mut depth = 0usize;
-            let mut expecting_param = true;
-            while idx < func_idx {
-                match tokens[idx].value.as_str() {
-                    "<" => depth += 1,
-                    ">" if depth == 0 => break,
-                    ">" => depth -= 1,
-                    "," if depth == 0 => expecting_param = true,
-                    _ if depth == 0 && expecting_param => {
-                        if tokens[idx].r#type == TokenType::Identifier {
-                            params.push(tokens[idx].value.clone());
-                            expecting_param = false;
-                        }
-                    }
-                    _ => {}
-                }
-                idx += 1;
-            }
-            if tokens.get(idx).map(|token| token.value.as_str()) != Some(">") {
-                continue;
-            }
-            idx += 1;
-        }
-
-        let trait_impl = (idx..func_idx).find(|&index| tokens[index].value == "for");
-        if let Some(for_idx) = trait_impl {
-            idx = for_idx + 1;
-        }
-        while idx < func_idx
-            && tokens[idx].r#type != TokenType::Identifier
-            && tokens[idx].value != "{"
-        {
-            idx += 1;
-        }
-        let Some(receiver) = tokens
-            .get(idx)
-            .filter(|token| token.r#type == TokenType::Identifier)
-            .map(|token| token.value.clone())
-        else {
-            continue;
-        };
-        while idx < func_idx && tokens[idx].value != "{" {
-            idx += 1;
-        }
-        let Some(block_end) = matching_token(tokens, idx, "{", "}") else {
-            continue;
-        };
-        if func_idx > idx && func_idx < block_end {
-            return Some((receiver, params));
-        }
-    }
-    None
-}
-
-fn substitute_type_parameters(ty: &str, params: &[String], args: &[String]) -> String {
-    let replacements: HashMap<_, _> = params
-        .iter()
-        .map(String::as_str)
-        .zip(args.iter().map(String::as_str))
-        .collect();
-    let mut output = String::new();
-    let mut chars = ty.char_indices().peekable();
-    while let Some((start, ch)) = chars.next() {
-        if ch == '_' || ch.is_ascii_alphabetic() {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(next, next_ch)) = chars.peek() {
-                if next_ch == '_' || next_ch.is_ascii_alphanumeric() {
-                    chars.next();
-                    end = next + next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let identifier = &ty[start..end];
-            output.push_str(replacements.get(identifier).copied().unwrap_or(identifier));
-        } else {
-            output.push(ch);
-        }
-    }
-    output
-}
-
 /// Best-effort inference of a simple expression's type, starting at
 /// `start_idx` of `tokens`. Returns a string type or `None`.
 ///
@@ -2565,62 +2715,31 @@ fn infer_expr_type(
             None
         };
 
-        // Qualified calls may include both a module and an associated type,
-        // e.g. `net::TcpStream::connect(...)`.
+        // `module::member(...)` — cross-module qualified call.
         if tokens.get(idx + 1).map(|n| n.value.as_str()) == Some("::") {
-            let mut path = vec![t.value.as_str()];
-            let mut path_idx = idx + 1;
-            while tokens.get(path_idx).map(|token| token.value.as_str()) == Some("::")
-                && tokens
-                    .get(path_idx + 1)
-                    .is_some_and(|token| token.r#type == TokenType::Identifier)
-            {
-                path.push(tokens[path_idx + 1].value.as_str());
-                path_idx += 2;
-            }
-            if tokens.get(path_idx).map(|token| token.value.as_str()) == Some("(") {
-                let Some(close_idx) = matching_token(tokens, path_idx, "(", ")") else {
-                    return Some("unknown".to_string());
-                };
-                let call_type = if path.len() >= 3 {
-                    if let (Some(lsp), Some(uri)) = (lsp, uri) {
-                        lsp.imported_method_return_type(
-                            uri,
-                            path[path.len() - 2],
-                            path[path.len() - 1],
-                        )
-                    } else {
-                        None
-                    }
-                } else if path.len() == 2 {
-                    if let (Some(lsp), Some(uri)) = (lsp, uri) {
-                        lsp.imported_signature(uri, path[0], path[1])
-                            .and_then(|signature| signature.return_type)
-                    } else {
-                        None
-                    }
-                } else {
-                    ret_type(path[0])
-                };
-                let mut inferred = call_type.unwrap_or_else(|| "unknown".to_string());
-                let mut chain_idx = close_idx + 1;
-                while tokens.get(chain_idx).map(|token| token.value.as_str()) == Some(".")
-                    && tokens
-                        .get(chain_idx + 1)
-                        .is_some_and(|token| token.r#type == TokenType::Identifier)
-                    && tokens.get(chain_idx + 2).map(|token| token.value.as_str()) == Some("(")
-                {
-                    let method = tokens[chain_idx + 1].value.as_str();
-                    let method_close = matching_token(tokens, chain_idx + 2, "(", ")")?;
-                    inferred = lsp
-                        .zip(uri)
-                        .and_then(|(lsp, uri)| {
-                            lsp.imported_method_return_type(uri, &inferred, method)
-                        })
-                        .unwrap_or_else(|| "unknown".to_string());
-                    chain_idx = method_close + 1;
+            let module = t.value.clone();
+            let member = tokens.get(idx + 2).map(|n| n.value.clone());
+            let is_call = tokens.get(idx + 3).map(|n| n.value.as_str()) == Some("(");
+            if let Some(ref m) = member {
+                let rt = ret_type(m);
+                if rt.is_some() {
+                    return rt;
                 }
-                return Some(inferred);
+                if is_call {
+                    if let (Some(lsp), Some(uri)) = (lsp, uri) {
+                        if let Some(sig) = lsp.imported_method_signature(uri, &module, m) {
+                            return sig.return_type.or(Some("unknown".to_string()));
+                        }
+                    }
+                }
+                if is_call {
+                    if let (Some(lsp), Some(uri)) = (lsp, uri) {
+                        if let Some(sig) = lsp.imported_signature(uri, &module, m) {
+                            return sig.return_type.or(Some("unknown".to_string()));
+                        }
+                    }
+                    return Some("unknown".to_string());
+                }
             }
             return None;
         }
@@ -2628,8 +2747,7 @@ fn infer_expr_type(
         // Plain call `name(...)`.
         if tokens.get(idx + 1).map(|n| n.value.as_str()) == Some("(") {
             // Constructor / function call `f(...)`. Resolve the return type.
-            let close_idx = matching_token(tokens, idx + 1, "(", ")")?;
-            let mut inferred = ret_type(&t.value).unwrap_or_else(|| {
+            return Some(ret_type(&t.value).unwrap_or_else(|| {
                 // Known uppercase type constructor (e.g. `Range(...)`) → itself.
                 if t.value
                     .chars()
@@ -2641,26 +2759,10 @@ fn infer_expr_type(
                 } else {
                     "unknown".to_string()
                 }
-            });
-            let mut chain_idx = close_idx + 1;
-            while tokens.get(chain_idx).map(|token| token.value.as_str()) == Some(".")
-                && tokens
-                    .get(chain_idx + 1)
-                    .is_some_and(|token| token.r#type == TokenType::Identifier)
-                && tokens.get(chain_idx + 2).map(|token| token.value.as_str()) == Some("(")
-            {
-                let method = tokens[chain_idx + 1].value.as_str();
-                let method_close = matching_token(tokens, chain_idx + 2, "(", ")")?;
-                inferred = lsp
-                    .zip(uri)
-                    .and_then(|(lsp, uri)| lsp.imported_method_return_type(uri, &inferred, method))
-                    .unwrap_or_else(|| "unknown".to_string());
-                chain_idx = method_close + 1;
-            }
-            return Some(inferred);
+            }));
         }
 
-        if let Some(sym) = state.find_definition(&t.value) {
+        if let Some(sym) = state.resolve_symbol(t) {
             return sym.type_info.clone();
         }
         if t.value
@@ -2754,7 +2856,7 @@ fn argument_position_hints(
 fn is_punctuation(v: &str) -> bool {
     matches!(
         v,
-        "(" | ")" | "[" | "]" | "," | ":" | "::" | "." | ";" | "{ " | "}"
+        "(" | ")" | "[" | "]" | "," | ":" | "::" | "." | ";" | "{" | "}"
     )
 }
 
@@ -2993,16 +3095,17 @@ fn build_lib_paths(file_path: &str, workspace_roots: &[PathBuf]) -> Vec<String> 
         }
     }
 
-    for key in ["GOBOL_INSTALL_DIR", "GOBOL_HOME"] {
-        if let Ok(install_dir) = std::env::var(key) {
-            let install = PathBuf::from(&install_dir);
-            for path in [install.join("lib"), install] {
-                if path.join("std").is_dir() {
-                    if let Some(path) = path.to_str() {
-                        paths.push(path.to_string());
-                    }
-                }
-            }
+    if let Ok(install_dir) = std::env::var("GOBOL_INSTALL_DIR") {
+        // lib_paths entries must point at the *parent* of the std/ directory so
+        // that `import std;` resolves to <lib_path>/std/mod.gbl. The installed
+        // layout is <install>/lib/std/mod.gbl (also <install>/std/mod.gbl for
+        // legacy installs). See grape.rs find_std_path() for the same rule.
+        let install = PathBuf::from(&install_dir);
+        if let Some(p) = install.join("lib").to_str() {
+            paths.push(p.to_string());
+        }
+        if let Some(p) = install.to_str() {
+            paths.push(p.to_string());
         }
     }
 
@@ -3547,97 +3650,77 @@ impl LanguageServer for GobolLsp {
             None => return Ok(None),
         };
 
-        let mut hover_text = String::new();
-        let mut sym_not_found = true;
-        if let Some(sym) =
-            state.find_definition_at(&token.value, pos.position.line, pos.position.character)
-        {
-            sym_not_found = false;
-            let signature = state.signatures.get(&sym.name);
-            let type_info = hover_type_info(sym, state, Some(self), Some(&uri));
-            let declaration = hover_declaration(sym, state, signature, type_info.as_deref());
-            let context = sym.parent.as_deref().map(|parent| {
-                if sym.kind == SymKind::EnumVariant {
-                    format!("Variant of {}", parent)
-                } else {
-                    format!("Member of {}", parent)
-                }
-            });
-            hover_text = render_hover_markdown(
-                sym.kind.label(),
-                &declaration,
-                context.as_deref(),
-                signature,
-                type_info.as_deref(),
-                sym.doc_comment.as_deref(),
-                sym.deprecated_msg.as_deref(),
-            );
+        // In-document symbols resolve innermost scope first, so a local
+        // always hides a same-named function or method.
+        let mut hover_text = match state.resolve_symbol(token) {
+            Some(symbol) => {
+                let mut text = render_symbol_hover(symbol, state, Some(self), Some(&uri));
 
-            // A `from module import Type` entry is initially indexed as a
-            // local function-like symbol. Replace that placeholder with
-            // the real imported declaration so types get the correct
-            // hover kind, signature, and documentation.
-            if let Some(module) = sym.parent.as_ref().and_then(|p| state.module_imported(p)) {
-                if let Some((_n, _m, imported_kind, imported_ty, _u, _l, _c, doc)) =
-                    self.resolve_imported_symbol(&uri, &token.value).await
+                // A `from module import Type` entry is initially indexed as a
+                // local function-like symbol. Replace that placeholder with
+                // the real imported declaration so types get the correct
+                // hover kind, signature, and documentation.
+                if let Some(module) = symbol
+                    .parent
+                    .as_deref()
+                    .and_then(|parent| state.module_imported(parent))
                 {
-                    let imported_signature = self.imported_signature(&uri, &module, &token.value);
+                    if let Some((_n, _m, imported_kind, imported_ty, _u, _l, _c, doc)) =
+                        self.resolve_imported_symbol(&uri, &token.value).await
+                    {
+                        let imported_signature =
+                            self.imported_signature(&uri, &module, &token.value);
+                        let declaration = imported_hover_declaration(
+                            &imported_kind,
+                            &token.value,
+                            imported_signature.as_ref(),
+                            imported_ty.as_deref(),
+                        );
+                        text = render_hover_markdown(
+                            &imported_kind,
+                            &declaration,
+                            Some(&format!("Imported from {}", module)),
+                            imported_signature.as_ref(),
+                            imported_ty.as_deref(),
+                            doc.as_deref(),
+                            symbol.deprecated_msg.as_deref(),
+                        );
+                    }
+                }
+                text
+            }
+            // Cross-file fallback: the token may be a function/type defined in a
+            // module this document imports (e.g. `lib::greet` or `from lib import
+            // greet`).  Surface the imported definition's full signature, its
+            // source module and (when available) its doc comment.
+            None => match self.resolve_imported_symbol(&uri, &token.value).await {
+                Some((_name, module, kind_label, ty, _file_uri, _line, _col, doc_comment)) => {
+                    let signature = self.imported_signature(&uri, &module, &token.value);
                     let declaration = imported_hover_declaration(
-                        &imported_kind,
+                        &kind_label,
                         &token.value,
-                        imported_signature.as_ref(),
-                        imported_ty.as_deref(),
+                        signature.as_ref(),
+                        ty.as_deref(),
                     );
-                    hover_text = render_hover_markdown(
-                        &imported_kind,
+                    render_hover_markdown(
+                        &kind_label,
                         &declaration,
                         Some(&format!("Imported from {}", module)),
-                        imported_signature.as_ref(),
-                        imported_ty.as_deref(),
-                        doc.as_deref(),
-                        sym.deprecated_msg.as_deref(),
-                    );
+                        signature.as_ref(),
+                        if ty.as_deref() == Some("-") {
+                            None
+                        } else {
+                            ty.as_deref()
+                        },
+                        doc_comment.as_deref(),
+                        None,
+                    )
                 }
-            }
-        }
-
-        if hover_text.is_empty() {
-            hover_text =
-                render_hover_markdown("Identifier", &token.value, None, None, None, None, None);
-        }
-
-        // Cross-file fallback: the token may be a function/type defined in a
-        // module this document imports (e.g. `lib::greet` or `from lib import
-        // greet`).  Surface the imported definition's full signature, its
-        // source module and (when available) its doc comment.
-        if sym_not_found {
-            let uri_q = uri.clone();
-            let resolved = self.resolve_imported_symbol(&uri_q, &token.value).await;
-            if let Some((_name, module, kind_label, ty, _file_uri, _line, _col, doc_comment)) =
-                resolved
-            {
-                let signature = self.imported_signature(&uri_q, &module, &token.value);
-                let declaration = imported_hover_declaration(
-                    &kind_label,
-                    &token.value,
-                    signature.as_ref(),
-                    ty.as_deref(),
-                );
-                hover_text = render_hover_markdown(
-                    &kind_label,
-                    &declaration,
-                    Some(&format!("Imported from {}", module)),
-                    signature.as_ref(),
-                    if ty.as_deref() == Some("-") {
-                        None
-                    } else {
-                        ty.as_deref()
-                    },
-                    doc_comment.as_deref(),
-                    None,
-                );
-            }
-        }
+                None => {
+                    render_hover_markdown("Identifier", &token.value, None, None, None, None, None)
+                }
+            },
+        };
 
         // Qualified references such as `math::abs` or `TcpListener::bind`
         // need the qualifier to disambiguate ordinary module functions from
@@ -3726,10 +3809,9 @@ impl LanguageServer for GobolLsp {
             }
         }
 
-        // 1. Definition in this document.
-        if let Some(sym) =
-            state.find_definition_at(&token.value, pos.position.line, pos.position.character)
-        {
+        // 1. Definition in this document, nearest scope first — a local hides
+        //    a same-named function or method, just as in hover.
+        if let Some(sym) = state.resolve_symbol(token) {
             // If the local symbol is a `from lib import greet` re-export (its
             // parent names an imported module), prefer the definition in that
             // module's source file so Ctrl+Click lands on the real code.
@@ -4429,61 +4511,6 @@ impl GobolLsp {
         None
     }
 
-    fn imported_method_return_type(
-        &self,
-        uri: &str,
-        receiver_type: &str,
-        method: &str,
-    ) -> Option<String> {
-        let (receiver, type_args) = generic_type_parts(receiver_type);
-        let mut modules = self.imported_module_names_blocking(uri);
-        modules.extend(self.list_std_modules(uri).into_iter().map(|(name, _)| name));
-        modules.sort();
-        modules.dedup();
-
-        let file_path = uri_to_path(uri);
-        let roots = self
-            .workspace_roots
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        for module in modules {
-            let Some(module_path) = resolve_module_file(&file_path, &module, &roots) else {
-                continue;
-            };
-            let Ok(source) = std::fs::read_to_string(module_path) else {
-                continue;
-            };
-            let tokens = lex_source(&source);
-            let Some(func_idx) = (0..tokens.len()).find(|&index| {
-                tokens[index].value == "func"
-                    && tokens
-                        .get(index + 1)
-                        .is_some_and(|name| name.value == method)
-            }) else {
-                continue;
-            };
-            let Some((impl_receiver, params)) = impl_type_context(&tokens, func_idx) else {
-                continue;
-            };
-            if impl_receiver != receiver {
-                continue;
-            }
-            let Some(signature) = collect_signatures(&tokens, &source).remove(method) else {
-                continue;
-            };
-            let Some(return_type) = signature.return_type else {
-                return None;
-            };
-            return Some(substitute_type_parameters(
-                &return_type,
-                &params,
-                &type_args,
-            ));
-        }
-        None
-    }
-
     fn imported_module_names_blocking(&self, uri: &str) -> Vec<String> {
         self.documents
             .try_read()
@@ -4643,11 +4670,7 @@ impl GobolLsp {
                 continue;
             }
             let name = t.value.clone();
-            if state
-                .find_definition_at(&name, t.line.saturating_sub(1) as u32, t.col as u32)
-                .is_some()
-                || state.module_imported(&name).is_some()
-            {
+            if state.resolve_symbol(t).is_some() || state.module_imported(&name).is_some() {
                 continue;
             }
             // Is it exported by some importable module?
@@ -5338,7 +5361,6 @@ mod tests {
         let signature = FuncSignature {
             name: "greet".to_string(),
             is_static: false,
-            generic_params: vec![],
             param_names: vec!["name".to_string()],
             param_types: vec![Some("str".to_string())],
             param_labels: vec!["name: str".to_string()],
@@ -5662,6 +5684,76 @@ var tests: [(str, func(): bool)] = [(\"timeout\", test_connect_timeout)];\n";
     }
 
     #[test]
+    fn test_local_parameter_shadows_same_named_function_reference() {
+        let source = "func index(index: int): int { index }\n\
+func caller(): int { index(1) }\n";
+        let tokens = lex(source);
+        let symbols = build_symbol_index(&tokens, source);
+        let decoded = decode(&build_semantic_tokens(&tokens, &symbols));
+
+        assert!(decoded.contains(&(0, 5, "function".to_string())));
+        assert!(decoded.contains(&(0, 11, "parameter".to_string())));
+        assert!(
+            decoded.contains(&(0, 30, "variable".to_string())),
+            "parameter reference should use variable coloring, got {:?}",
+            decoded
+        );
+        assert!(
+            decoded.contains(&(1, 21, "function".to_string())),
+            "function call outside the parameter's scope should stay a function, got {:?}",
+            decoded
+        );
+    }
+
+    #[test]
+    fn test_impl_method_index_references_are_local_variables() {
+        let source = "impl<T> Vec<T> {\n\
+    func index(self, index: int): T {\n\
+        self.get(index)\n\
+    }\n\
+    func get(self, index: int): T {\n\
+        if index < 0 || index >= self._len {\n\
+            panic(\"index out of bounds\");\n\
+        }\n\
+        self._data[index]\n\
+    }\n\
+    func set(self, index: int, value: T) {\n\
+        if index < 0 || index >= self._len {\n\
+            panic(\"index out of bounds\");\n\
+        }\n\
+        var addr: int = builtins::gobol_array_elem_addr(self._data, index);\n\
+        builtins::gobol_mem_store(addr, value);\n\
+    }\n\
+}\n";
+        let tokens = lex(source);
+        let symbols = build_symbol_index(&tokens, source);
+        let decoded = decode(&build_semantic_tokens(&tokens, &symbols));
+
+        let index_references: Vec<_> = tokens
+            .iter()
+            .filter(|token| {
+                token.r#type == TokenType::Identifier
+                    && token.value == "index"
+                    && find_symbol_at(&symbols, token.line, token.col).is_none()
+            })
+            .collect();
+        assert_eq!(index_references.len(), 7);
+        for token in index_references {
+            assert!(
+                decoded.contains(&(
+                    (token.line - 1) as u32,
+                    token.col as u32,
+                    "variable".to_string()
+                )),
+                "expected index at {}:{} to be a local variable, got {:?}",
+                token.line,
+                token.col,
+                decoded
+            );
+        }
+    }
+
+    #[test]
     fn test_format_string_braces_are_operators() {
         let source = "var s = @\"{value}\";\n";
         let tokens = lex(source);
@@ -5913,49 +6005,6 @@ mod unit_new {
     }
 
     #[test]
-    fn generic_return_and_parameter_types_keep_compact_nested_syntax() {
-        let src =
-            "func wrap<T>(value: Option<T>): Result<Option<T>, str> { Result::Err(\"error\") }\n";
-        let tokens = lex(src);
-        let signatures = collect_signatures(&tokens, src);
-        let signature = &signatures["wrap"];
-
-        assert_eq!(signature.param_labels, ["value: Option<T>"]);
-        assert_eq!(
-            signature.return_type.as_deref(),
-            Some("Result<Option<T>, str>")
-        );
-        assert_eq!(signature.generic_params, ["T"]);
-        assert_eq!(
-            signature_help_for(signature, 0).signatures[0].label,
-            "func wrap<T>(value: Option<T>): Result<Option<T>, str>"
-        );
-
-        let symbol = build_symbol_index(&tokens, src)
-            .into_iter()
-            .find(|symbol| symbol.name == "wrap")
-            .expect("find generic function symbol");
-        assert_eq!(symbol.type_info.as_deref(), Some("Result<Option<T>, str>"));
-        let state = DocState {
-            source: src.to_string(),
-            tokens,
-            symbols: vec![symbol.clone()],
-            errors: vec![],
-            signatures: signatures.clone(),
-            func_types: HashMap::new(),
-        };
-        assert_eq!(
-            hover_declaration(
-                &symbol,
-                &state,
-                Some(signature),
-                symbol.type_info.as_deref()
-            ),
-            "func wrap<T>(value: Option<T>): Result<Option<T>, str>"
-        );
-    }
-
-    #[test]
     fn collect_signatures_static_and_no_parens() {
         let toks = lex("static func make(): Point {\n    Point(0,0)\n}\n");
         let sigs = collect_signatures(&toks, "");
@@ -5986,7 +6035,6 @@ mod unit_new {
         let sig = FuncSignature {
             name: "f".into(),
             is_static: false,
-            generic_params: vec![],
             param_names: vec!["a".into(), "b".into()],
             param_types: vec![Some("int".into()), Some("str".into())],
             param_labels: vec!["a: int".into(), "b: str".into()],
@@ -6160,9 +6208,239 @@ mod unit_new {
             func_types: Default::default(),
         };
 
-        assert!(state.find_definition_at("value", 1, 10).is_some());
-        assert!(state.find_definition_at("value", 4, 4).is_none());
+        // Hovering the `value` declaration itself resolves to the variable.
+        let declared = state.token_at(1, 10).expect("declaration token");
+        let declared_symbol = state.resolve_symbol(declared).expect("local declaration");
+        assert_eq!(declared_symbol.kind, SymKind::Variable);
+
+        // In `second`, `value` resolves to nothing: the variable lives in
+        // `first`'s scope and no global with that name exists.
+        let foreign = state.token_at(4, 4).expect("reference token");
+        assert!(state.resolve_symbol(foreign).is_none());
         assert!(state.visible_locals(4, 4).iter().all(|s| s.name != "value"));
+    }
+
+    #[test]
+    fn local_parameter_shadows_same_named_method_in_resolution() {
+        // `std/vec.gbl`: `index_mut(self, index: int)` declares a parameter
+        // that shares its name with the `func index` method of the same impl
+        // block. The parameter must win inside the method body.
+        let src = "impl<T> Vec<T> {\n\
+                   func index(self, index: int): T {\n\
+                   self.get(index)\n\
+                   }\n\
+                   func index_mut(self, index: int): Ref<T> {\n\
+                   self.get(index);\n\
+                   }\n\
+                   }\n";
+        let toks = lex(src);
+        let state = DocState {
+            source: src.into(),
+            tokens: toks.clone(),
+            symbols: build_symbol_index(&toks, src),
+            errors: vec![],
+            signatures: collect_signatures(&toks, src),
+            func_types: Default::default(),
+        };
+
+        let index_tokens: Vec<&Token> = toks
+            .iter()
+            .filter(|t| t.r#type == TokenType::Identifier && t.value == "index")
+            .collect();
+        assert_eq!(index_tokens.len(), 5, "unexpected token layout");
+
+        // [method declaration, parameter, body reference, parameter, body
+        // reference] in source order. Hovering a declaration position must
+        // keep the declaration itself instead of a same-named sibling.
+        let method = state
+            .resolve_symbol(index_tokens[0])
+            .expect("method declaration");
+        assert_eq!(method.kind, SymKind::Method);
+
+        let own_parameter = state
+            .resolve_symbol(index_tokens[2])
+            .expect("own parameter");
+        assert_eq!(own_parameter.kind, SymKind::Parameter);
+        assert_eq!(own_parameter.type_info.as_deref(), Some("int"));
+        assert_eq!(own_parameter.col, index_tokens[1].col);
+
+        // The reported bug: `index` inside `index_mut` resolved to the
+        // same-named method instead of the local parameter.
+        let shadowed = state
+            .resolve_symbol(index_tokens[4])
+            .expect("shadowing parameter");
+        assert_eq!(shadowed.kind, SymKind::Parameter);
+        assert_eq!(shadowed.type_info.as_deref(), Some("int"));
+        assert_eq!(shadowed.col, index_tokens[3].col);
+    }
+
+    #[test]
+    fn bare_reference_prefers_module_scope_over_impl_methods() {
+        let src = "impl Vec {\n\
+                   func index(self): int { 0 }\n\
+                   }\n\
+                   func index(i: int): int { i }\n\
+                   func caller(): int {\n\
+                   index(1)\n\
+                   }\n";
+        let toks = lex(src);
+        let state = DocState {
+            source: src.into(),
+            tokens: toks.clone(),
+            symbols: build_symbol_index(&toks, src),
+            errors: vec![],
+            signatures: collect_signatures(&toks, src),
+            func_types: Default::default(),
+        };
+
+        let index_tokens: Vec<&Token> = toks
+            .iter()
+            .filter(|t| t.r#type == TokenType::Identifier && t.value == "index")
+            .collect();
+        assert_eq!(index_tokens.len(), 3, "unexpected token layout");
+
+        // The bare call in `caller` names the module-level function, even
+        // though an impl method with the same name exists.
+        let call = state
+            .resolve_symbol(index_tokens[2])
+            .expect("global function");
+        assert_eq!(call.kind, SymKind::Function);
+        assert_eq!(call.col, index_tokens[1].col);
+    }
+
+    #[test]
+    fn member_and_qualified_references_skip_the_local_tier() {
+        let src = "impl Vec {\n\
+                   func index(self): int { 0 }\n\
+                   }\n\
+                   func index(i: int): int { i }\n\
+                   func caller(v: Vec): int {\n\
+                   v.index(1)\n\
+                   }\n\
+                   func qualified(v: Vec): int {\n\
+                   Vec::index(v)\n\
+                   }\n";
+        let toks = lex(src);
+        let state = DocState {
+            source: src.into(),
+            tokens: toks.clone(),
+            symbols: build_symbol_index(&toks, src),
+            errors: vec![],
+            signatures: collect_signatures(&toks, src),
+            func_types: Default::default(),
+        };
+
+        let index_tokens: Vec<&Token> = toks
+            .iter()
+            .filter(|t| t.r#type == TokenType::Identifier && t.value == "index")
+            .collect();
+        assert_eq!(index_tokens.len(), 4, "unexpected token layout");
+
+        // `v.index` is a member access: the impl method wins over the
+        // same-named module function.
+        let member = state.resolve_symbol(index_tokens[2]).expect("method");
+        assert_eq!(member.kind, SymKind::Method);
+
+        // `Vec::index` names the member under the `Vec` qualifier.
+        let qualified = state
+            .resolve_symbol(index_tokens[3])
+            .expect("qualified member");
+        assert_eq!(qualified.kind, SymKind::Method);
+    }
+
+    #[tokio::test]
+    async fn hover_renders_shadowed_parameter_not_the_method() {
+        let src = "impl<T> Vec<T> {\n\
+                   func index(self, index: int): T {\n\
+                   self.get(index)\n\
+                   }\n\
+                   func index_mut(self, index: int): Ref<T> {\n\
+                   self.get(index);\n\
+                   }\n\
+                   }\n";
+        let tokens = lex_source(src);
+        let state = DocState {
+            source: src.to_string(),
+            tokens: tokens.clone(),
+            symbols: build_symbol_index(&tokens, src),
+            errors: vec![],
+            signatures: collect_signatures(&tokens, src),
+            func_types: Default::default(),
+        };
+        let uri = url::Url::parse("file:///hover-shadow.gbl").expect("valid URI");
+
+        let client_holder = Arc::new(std::sync::Mutex::new(None));
+        let holder = client_holder.clone();
+        let (_service, _socket) = LspService::build(move |client| {
+            *holder.lock().unwrap() = Some(client.clone());
+            GobolLsp {
+                client,
+                documents: Arc::new(RwLock::new(HashMap::new())),
+                open_documents: Arc::new(RwLock::new(HashMap::new())),
+                workspace_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
+            }
+        })
+        .finish();
+        let client = client_holder
+            .lock()
+            .unwrap()
+            .take()
+            .expect("capture LSP client");
+        let lsp = GobolLsp {
+            client,
+            documents: Arc::new(RwLock::new(HashMap::new())),
+            open_documents: Arc::new(RwLock::new(HashMap::new())),
+            workspace_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
+        };
+        lsp.documents.write().await.insert(uri.to_string(), state);
+
+        let hover_at = |token: &Token| {
+            Box::pin(lsp.hover(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new((token.line - 1) as u32, token.col as u32),
+                },
+                work_done_progress_params: Default::default(),
+            }))
+        };
+
+        // Hovering `index` inside `index_mut`'s body must show the parameter,
+        // not the same-named `func index` method.
+        let reference = tokens
+            .iter()
+            .rev()
+            .find(|t| t.r#type == TokenType::Identifier && t.value == "index")
+            .expect("index reference")
+            .clone();
+        let hover = hover_at(&reference).await.expect("hover succeeds");
+        let text = match hover.expect("hover contents").contents {
+            HoverContents::Markup(markup) => markup.value,
+            _ => panic!("expected markdown hover contents"),
+        };
+        assert!(text.contains("**parameter**"), "got: {text}");
+        assert!(text.contains("index: int"), "got: {text}");
+        assert!(
+            !text.contains("func index"),
+            "method signature leaked into a parameter hover: {text}"
+        );
+        assert!(
+            !text.contains("**Returns:**"),
+            "method return leaked into a parameter hover: {text}"
+        );
+
+        // The method declaration itself keeps its signature.
+        let declaration = tokens
+            .iter()
+            .find(|t| t.r#type == TokenType::Identifier && t.value == "index")
+            .expect("method declaration")
+            .clone();
+        let hover = hover_at(&declaration).await.expect("hover succeeds");
+        let text = match hover.expect("hover contents").contents {
+            HoverContents::Markup(markup) => markup.value,
+            _ => panic!("expected markdown hover contents"),
+        };
+        assert!(text.contains("**method**"), "got: {text}");
+        assert!(text.contains("func index"), "got: {text}");
     }
 
     #[test]
@@ -6454,102 +6732,6 @@ mod e2e_doc {
         );
 
         std::fs::remove_file(module_path).expect("remove temporary module");
-        std::fs::remove_dir(lib_dir).expect("remove temporary module directory");
-        std::fs::remove_dir(project_dir).expect("remove temporary project directory");
-    }
-
-    #[test]
-    fn infers_type_through_qualified_generic_method_chain() {
-        let project_dir = std::env::temp_dir().join(format!(
-            "gobol_lsp_generic_chain_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let lib_dir = project_dir.join("lib");
-        std::fs::create_dir_all(&lib_dir).expect("create temporary module directory");
-        let net_path = lib_dir.join("net.gbl");
-        std::fs::write(
-            &net_path,
-            "struct TcpStream {}\nimpl TcpStream {\n    func connect(addr: str, port: int, timeout_ms: int): Result<TcpStream, str>;\n}\n",
-        )
-        .expect("write network module");
-        let result_path = lib_dir.join("result.gbl");
-        std::fs::write(
-            &result_path,
-            "enum Result<T, E> { Ok(T), Err(E) }\nimpl<T, E> Result<T, E> {\n    func take(self): T { self._0 }\n}\n",
-        )
-        .expect("write result module");
-
-        let source = "import net;\nimport result;\nfunc main() {\n    var socket = net::TcpStream::connect(\"localhost\", 80, 1000).take();\n}\n";
-        let main_path = project_dir.join("main.gbl");
-        let uri = url::Url::from_file_path(&main_path).expect("convert main path to URI");
-        let state = analyze_document(uri.as_str(), source, &[project_dir.clone()]);
-        let client_holder = Arc::new(std::sync::Mutex::new(None));
-        let holder = client_holder.clone();
-        let (_service, _socket) = LspService::build(move |client| {
-            *holder.lock().unwrap() = Some(client.clone());
-            GobolLsp {
-                client,
-                documents: Arc::new(RwLock::new(HashMap::new())),
-                open_documents: Arc::new(RwLock::new(HashMap::new())),
-                workspace_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
-            }
-        })
-        .finish();
-        let client = client_holder
-            .lock()
-            .unwrap()
-            .take()
-            .expect("capture LSP client");
-        let documents = Arc::new(RwLock::new(HashMap::new()));
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("create test runtime")
-            .block_on(async {
-                documents
-                    .write()
-                    .await
-                    .insert(uri.to_string(), state.clone());
-            });
-        let lsp = GobolLsp {
-            client,
-            documents,
-            open_documents: Arc::new(RwLock::new(HashMap::new())),
-            workspace_roots: Arc::new(std::sync::RwLock::new(vec![project_dir.clone()])),
-        };
-        assert_eq!(
-            lsp.imported_method_return_type(uri.as_str(), "TcpStream", "connect")
-                .as_deref(),
-            Some("Result<TcpStream, str>")
-        );
-        assert_eq!(
-            lsp.imported_method_return_type(uri.as_str(), "Result<TcpStream, str>", "take")
-                .as_deref(),
-            Some("TcpStream")
-        );
-        let socket = state
-            .symbols
-            .iter()
-            .find(|symbol| symbol.name == "socket")
-            .expect("find socket variable");
-        assert_eq!(
-            hover_type_info(socket, &state, Some(&lsp), Some(uri.as_str())).as_deref(),
-            Some("TcpStream")
-        );
-        let hints = lsp.inlay_hints_for(
-            uri.as_str(),
-            &state,
-            Range::new(Position::new(0, 0), Position::new(4, 0)),
-        );
-        assert!(hints.iter().any(|hint| {
-            matches!(&hint.label, InlayHintLabel::String(label) if label == ": TcpStream")
-        }));
-
-        std::fs::remove_file(net_path).expect("remove network module");
-        std::fs::remove_file(result_path).expect("remove result module");
         std::fs::remove_dir(lib_dir).expect("remove temporary module directory");
         std::fs::remove_dir(project_dir).expect("remove temporary project directory");
     }

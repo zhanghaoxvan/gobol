@@ -2345,6 +2345,10 @@ impl StringLiteral {
                         res.push('\n');
                         i += 1;
                     }
+                    'r' => {
+                        res.push('\r');
+                        i += 1;
+                    }
                     't' => {
                         res.push('\t');
                         i += 1;
@@ -2357,7 +2361,19 @@ impl StringLiteral {
                         res.push('"');
                         i += 1;
                     }
-                    _ => res.push(chars[i]),
+                    '\'' => {
+                        res.push('\'');
+                        i += 1;
+                    }
+                    '0' => {
+                        res.push('\0');
+                        i += 1;
+                    }
+                    _ => {
+                        res.push('\\');
+                        res.push(chars[i + 1]);
+                        i += 1;
+                    }
                 }
             } else {
                 res.push(chars[i]);
@@ -2521,10 +2537,34 @@ impl FormatString {
             // `'n'` be appended again as a plain character.
             if c == '\\' && i + 1 < chars.len() {
                 match chars[i + 1] {
-                    'n' => res.push('\n'),
-                    't' => res.push('\t'),
-                    '\\' => res.push('\\'),
-                    '"' => res.push('"'),
+                    'n' => {
+                        res.push('\n');
+                        i += 1;
+                    }
+                    'r' => {
+                        res.push('\r');
+                        i += 1;
+                    }
+                    't' => {
+                        res.push('\t');
+                        i += 1;
+                    }
+                    '\\' => {
+                        res.push('\\');
+                        i += 1;
+                    }
+                    '"' => {
+                        res.push('"');
+                        i += 1;
+                    }
+                    '\'' => {
+                        res.push('\'');
+                        i += 1;
+                    }
+                    '0' => {
+                        res.push('\0');
+                        i += 1;
+                    }
                     // Unknown escape: keep the backslash; the following char is
                     // handled by the next iteration (matches prior behaviour).
                     _ => {

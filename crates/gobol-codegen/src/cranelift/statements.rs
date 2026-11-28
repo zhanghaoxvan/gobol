@@ -16,9 +16,7 @@ impl CraneliftBackend {
                 let current_terminated = bcx
                     .current_block()
                     .and_then(|block| bcx.func.layout.last_inst(block))
-                    .is_some_and(|inst| {
-                        bcx.func.dfg.insts[inst].opcode().is_terminator()
-                    });
+                    .is_some_and(|inst| bcx.func.dfg.insts[inst].opcode().is_terminator());
                 if current_terminated {
                     break;
                 }
@@ -256,9 +254,10 @@ impl CraneliftBackend {
         let result = (|| {
             // Range: range::new(start, end[, step])  or  Range::new(...)  or  start..end
             if let IRExpr::Call { func, args, .. } = iterable
-                && (func == "range::new" || func == "Range::new") {
-                    return self.translate_for_range(bcx, vars, args, body);
-                }
+                && (func == "range::new" || func == "Range::new")
+            {
+                return self.translate_for_range(bcx, vars, args, body);
+            }
             // String literal iteration: for ch in "abc"
             if let IRExpr::Literal(LitValue::Str(s)) = iterable {
                 return self.translate_for_string(bcx, vars, s, body);
@@ -314,7 +313,8 @@ impl CraneliftBackend {
         };
 
         let iv = self.declare_variable(bcx, loop_var_name, types::I64, &DataType::Int);
-        let idx_var = idx_var_name.map(|n| self.declare_variable(bcx, n, types::I64, &DataType::Int));
+        let idx_var =
+            idx_var_name.map(|n| self.declare_variable(bcx, n, types::I64, &DataType::Int));
 
         bcx.def_var(iv, start);
         if let Some(iv2) = idx_var {
@@ -391,7 +391,8 @@ impl CraneliftBackend {
             types::I64,
             &DataType::Int,
         );
-        let user_idx_var = idx_name.map(|n| self.declare_variable(bcx, n, types::I64, &DataType::Int));
+        let user_idx_var =
+            idx_name.map(|n| self.declare_variable(bcx, n, types::I64, &DataType::Int));
 
         let initial_value = match element_type {
             DataType::Float => bcx.ins().f64const(0.0),
@@ -601,18 +602,19 @@ impl CraneliftBackend {
             return Ok(());
         }
         if let IRExpr::Unary { op, operand } = target
-            && op == "*" {
-                let DataType::Pointer(inner) = self.type_resolver.infer_type(operand) else {
-                    return Err("cannot assign through a non-pointer value".to_string());
-                };
-                let ptr = self.translate_expr(bcx, operand)?;
-                let val = self.translate_expr(bcx, value)?;
-                let from = self.type_resolver.infer_type(value);
-                let val = self.coerce(bcx, val, &from, &inner)?;
-                let val = self.bitcast_to(bcx, val, self.data_type_to_clif(&inner)?);
-                bcx.ins().store(MemFlagsData::new(), val, ptr, 0);
-                return Ok(());
-            }
+            && op == "*"
+        {
+            let DataType::Pointer(inner) = self.type_resolver.infer_type(operand) else {
+                return Err("cannot assign through a non-pointer value".to_string());
+            };
+            let ptr = self.translate_expr(bcx, operand)?;
+            let val = self.translate_expr(bcx, value)?;
+            let from = self.type_resolver.infer_type(value);
+            let val = self.coerce(bcx, val, &from, &inner)?;
+            let val = self.bitcast_to(bcx, val, self.data_type_to_clif(&inner)?);
+            bcx.ins().store(MemFlagsData::new(), val, ptr, 0);
+            return Ok(());
+        }
         // Simple variable assignment
         if let IRExpr::Variable(name) = target {
             // Module-level mutable `var` global: store into shared slot.

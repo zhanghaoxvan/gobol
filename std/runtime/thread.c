@@ -3,6 +3,7 @@
  */
 #include "platform.h"
 #include "thread.h"
+#include "gc.h"
 
 typedef long long (*_gobol_thread_fn)(long long);
 
@@ -39,6 +40,11 @@ long long gobol_thread_spawn(long long func_ptr, long long arg) {
         free(state);
         return -1;
     }
+    /* The collector only scans the main thread's stack: once a second
+     * thread exists, automatic collection stays off for the rest of the
+     * process (threaded programs keep the pre-GC leak-until-exit behaviour
+     * instead of risking a false free). */
+    gobol_gc_disable_auto();
     /* Keep the result with an opaque handle until gobol_thread_join reads it. */
     return (long long)(intptr_t)state;
 }

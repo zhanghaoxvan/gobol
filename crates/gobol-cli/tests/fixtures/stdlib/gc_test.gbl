@@ -1,0 +1,26 @@
+// gc_test.gbl — Conservative mark-sweep GC end-to-end.
+//
+// The loop allocates ~10k structs of which all but two are garbage: the
+// allocation counter (reset by every collection) must come back under the
+// 1024 threshold, proving collections ran. The two survivors are read
+// afterwards to prove the collector never frees a reachable object.
+struct P {
+    x: int,
+    y: int
+};
+
+func main() {
+    var keep1 = P { x: 11, y: 22 };
+    var keep2 = P { x: 33, y: 44 };
+    var i = 0;
+    while i < 5000 {
+        var junk = P { x: i, y: i * 2 };
+        var junk2 = P { x: i + 1, y: i };
+        i = i + 1;
+    }
+    io::println(@"keep {keep1.x} {keep1.y} {keep2.x} {keep2.y}");
+    var pending = builtins::gobol_gc_alloc_count();
+    if pending < 1024 {
+        io::println("GC_RAN");
+    }
+}

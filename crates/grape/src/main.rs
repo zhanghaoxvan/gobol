@@ -1399,46 +1399,17 @@ fn compare_tags(a: &str, b: &str) -> std::cmp::Ordering {
 /// Find a library search path that allows `import std` to resolve.
 /// Returns the *parent* directory of the `std/` folder so that
 /// `resolve_module_file("std")` can find `<path>/std/mod.gbl`.
+///
+/// Priority: the project under development first (CWD, then the checkout
+/// the grape executable was built in), the explicitly installed copy
+/// (`GOBOL_INSTALL_DIR` / `GOBOL_HOME`) last.  A developer running grape
+/// from a source checkout must shadow a stale installed std — otherwise
+/// builds link against the old C runtime instead of the workspace's.
 fn find_std_path() -> Option<PathBuf> {
     let candidates: Vec<PathBuf> = {
         let mut v = Vec::new();
 
-        // 1. Explicit install roots. GOBOL_HOME is retained as a supported
-        // alias because the installer has historically used both names.
-        for key in ["GOBOL_INSTALL_DIR", "GOBOL_HOME"] {
-            if let Ok(dir) = std::env::var(key) {
-                v.extend(install_std_paths(&PathBuf::from(dir)));
-            }
-        }
-
-        // 2. Relative to the grape executable
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            if let Some(parent) = dir.parent() {
-                // Installed libraries live in ~/.gobol/lib/std.
-                let lib = parent.join("lib");
-                if lib.join("std").exists() {
-                    v.push(lib);
-                }
-                // Keep the old ~/.gobol/std layout as a fallback.
-                if parent.join("std").exists() {
-                    v.push(parent.to_path_buf());
-                }
-            }
-
-            // target/debug/ → project_root/  (std/ is at project root)
-            let p = dir
-                .parent()
-                .and_then(|d| d.parent())
-                .filter(|d| d.join("std").exists())
-                .map(|d| d.to_path_buf());
-            if let Some(p) = p {
-                v.push(p);
-            }
-        }
-
-        // 3. Relative to current working directory
+        // 1. Relative to the current working directory.
         if let Ok(cwd) = std::env::current_dir() {
             if cwd.join("std").exists() {
                 v.push(cwd.clone());
@@ -1450,6 +1421,43 @@ fn find_std_path() -> Option<PathBuf> {
                 && parent.join("std").exists()
             {
                 v.push(parent.to_path_buf());
+            }
+        }
+
+        // 2. Relative to the grape executable.
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            // target/debug/ → project_root/  (std/ is at project root)
+            let p = dir
+                .parent()
+                .and_then(|d| d.parent())
+                .filter(|d| d.join("std").exists())
+                .map(|d| d.to_path_buf());
+            if let Some(p) = p {
+                v.push(p);
+            }
+
+            if let Some(parent) = dir.parent() {
+                // Installed libraries live in ~/.gobol/lib/std.
+                let lib = parent.join("lib");
+                if lib.join("std").exists() {
+                    v.push(lib);
+                }
+                // Keep the old ~/.gobol/std layout as a fallback.
+                if parent.join("std").exists() {
+                    v.push(parent.to_path_buf());
+                }
+            }
+        }
+
+        // 3. Explicit install roots. GOBOL_HOME is retained as a supported
+        //    alias because the installer has historically used both names.
+        //    Checked last: a developer's checkout must shadow a stale
+        //    installed copy.
+        for key in ["GOBOL_INSTALL_DIR", "GOBOL_HOME"] {
+            if let Ok(dir) = std::env::var(key) {
+                v.extend(install_std_paths(&PathBuf::from(dir)));
             }
         }
 

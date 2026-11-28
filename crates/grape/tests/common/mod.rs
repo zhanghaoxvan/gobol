@@ -39,7 +39,9 @@ fn gobol_binary_dir() -> PathBuf {
 }
 
 /// Run `grape <args>` inside `project_dir` with the freshly built `gobol`
-/// compiler prepended to the child `PATH`.
+/// compiler prepended to the child `PATH`. `GOBOL_RUNTIME` pins the linked
+/// C runtime to the workspace copy so the tests stay hermetic even when an
+/// older gobol installation exists on the machine.
 pub fn run_grape(project_dir: &Path, args: &[&str]) -> Output {
     init_test_env();
     let path_var = env::join_paths(
@@ -47,10 +49,12 @@ pub fn run_grape(project_dir: &Path, args: &[&str]) -> Output {
             .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
     )
     .expect("failed to assemble PATH for the grape subprocess");
+    let workspace_runtime = workspace_root().join("std").join("runtime.c");
     Command::new(grape_binary())
         .args(args)
         .current_dir(project_dir)
         .env("PATH", path_var)
+        .env("GOBOL_RUNTIME", &workspace_runtime)
         .output()
         .expect("failed to spawn the grape binary")
 }

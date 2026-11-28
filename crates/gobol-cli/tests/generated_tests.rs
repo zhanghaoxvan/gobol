@@ -1088,3 +1088,13 @@ fn test_functions_lambda() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
+
+/// 用例：stdlib/gc_test.gbl | GC 自动回收垃圾、幸存对象数据完好
+#[test]
+fn test_stdlib_gc_test() {
+    let path = fixture_path("fixtures/stdlib/gc_test.gbl");
+    let result = run_gobol(path.to_str().unwrap(), false);
+    result.assert_success();
+    result.assert_stdout_contains("keep 11 22 33 44");
+    result.assert_stdout_contains("GC_RAN");
+}

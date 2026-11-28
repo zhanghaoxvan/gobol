@@ -163,6 +163,7 @@ impl TypeResolver {
             ("gobol_gc_collect", DataType::None_),
             ("gobol_gc_collect_now", DataType::None_),
             ("gobol_gc_alloc_count", DataType::Int),
+            ("gobol_gc_register_root", DataType::None_),
             ("gobol_malloc", DataType::Int),
             ("gobol_free", DataType::None_),
         ];
@@ -361,9 +362,10 @@ impl TypeResolver {
             } => {
                 let obj_ty = self.infer_type(object);
                 if method == "take"
-                    && let Some(payload_ty) = self.net_result_payload_type(object) {
-                        return payload_ty;
-                    }
+                    && let Some(payload_ty) = self.net_result_payload_type(object)
+                {
+                    return payload_ty;
+                }
                 if method == "add"
                     && (self.contains_str(object) || args.iter().any(|arg| self.contains_str(arg)))
                 {
@@ -372,9 +374,10 @@ impl TypeResolver {
                 // Struct constructor: Type::new(...)
                 if method == "new"
                     && let IRExpr::Variable(name) = object.as_ref()
-                        && self.has_struct(name) {
-                            return DataType::Struct(name.clone());
-                        }
+                    && self.has_struct(name)
+                {
+                    return DataType::Struct(name.clone());
+                }
                 // Intrinsic arithmetic methods on primitive types
                 if let Some(rt) = self.intrinsic_method_return_type(method, &obj_ty) {
                     return rt;
@@ -675,6 +678,9 @@ pub struct CraneliftBackend {
     /// Custom linker entry symbol, emitted without the usual Gobol prefix.
     entry_point: Option<String>,
     debugger_enabled: bool,
+    /// True when the build links no C runtime (`no_std` / bare metal): the
+    /// GC runtime is absent, so no root registration is emitted.
+    no_runtime: bool,
 }
 
 impl CraneliftBackend {
@@ -906,6 +912,12 @@ impl CraneliftBackend {
         let mut sig = self.module.make_signature();
         sig.returns.push(AbiParam::new(types::I64));
         self.declare_import("gobol_gc_alloc_count", sig);
+
+        // void gobol_gc_register_root(ptr) — register a module-level global
+        // slot so the conservative collector scans its content each cycle.
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_gc_register_root", sig);
 
         // ptr gobol_array_new()
         let sig = self.module.make_signature();
@@ -1490,6 +1502,19 @@ impl CraneliftBackend {
                 self.diverged = false;
                 bcx.seal_block(entry);
 
+                // Register every module-level global slot as a GC root so
+                // the conservative collector scans globals' contents each
+                // cycle. Must run before the initializers: they may allocate
+                // and trigger the first collection. (Skipped for no_std
+                // builds, which link no GC runtime.)
+                if !self.no_runtime {
+                    let global_names: Vec<String> = self.global_vars.keys().cloned().collect();
+                    for name in global_names {
+                        let slot = self.global_addr(&mut bcx, &name);
+                        self.call_runtime(&mut bcx, "gobol_gc_register_root", &[slot]);
+                    }
+                }
+
                 // Initialize module-level mutable `var` globals before running
                 // any user code in main.
                 self.translate_global_inits(&mut bcx)?;
@@ -1502,9 +1527,7 @@ impl CraneliftBackend {
                 let current_block = bcx.current_block();
                 let current_terminated = current_block
                     .and_then(|block| bcx.func.layout.last_inst(block))
-                    .is_some_and(|inst| {
-                        bcx.func.dfg.insts[inst].opcode().is_terminator()
-                    });
+                    .is_some_and(|inst| bcx.func.dfg.insts[inst].opcode().is_terminator());
                 if current_block.is_some() && !current_terminated {
                     let zero = bcx.ins().iconst(types::I64, 0);
                     bcx.ins().return_(&[zero]);
@@ -1691,13 +1714,14 @@ impl CraneliftBackend {
         }
         // Cast struct -> str: call StructName_convert_str(self).
         if matches!(target, DataType::Str)
-            && let DataType::Struct(name) = &src {
-                let full = format!("{}::convert_str", name);
-                // convert_str(self) → arity = 1
-                if self.func_symbols.contains_key(&(full.clone(), 1)) {
-                    return self.translate_call(bcx, &full, std::slice::from_ref(expr));
-                }
+            && let DataType::Struct(name) = &src
+        {
+            let full = format!("{}::convert_str", name);
+            // convert_str(self) → arity = 1
+            if self.func_symbols.contains_key(&(full.clone(), 1)) {
+                return self.translate_call(bcx, &full, std::slice::from_ref(expr));
             }
+        }
         Ok(match (&src, target) {
             (DataType::Int, DataType::Float) => bcx.ins().fcvt_from_sint(types::F64, v),
             (DataType::Float, DataType::Int) => bcx.ins().fcvt_to_sint(types::I64, v),
@@ -2047,9 +2071,8 @@ impl CraneliftBackend {
         let data_id = self.global_vars.get(name).map(|g| g.0).unwrap_or_else(|| {
             // Shouldn't happen: force a dummy slot so compilation continues.
             eprintln!("internal: missing global slot for {}", name);
-            
-            self
-                .module
+
+            self.module
                 .declare_data("gbl_missing", Linkage::Local, false, false)
                 .map_err(|e| eprintln!("{}", e))
                 .unwrap()
@@ -2375,6 +2398,7 @@ impl CraneliftBackend {
             current_constructor: None,
             entry_point: None,
             debugger_enabled: false,
+            no_runtime: false,
         })
     }
 
@@ -2390,6 +2414,9 @@ impl CraneliftBackend {
         opts: &LinkOptions,
     ) -> Result<(), String> {
         self.debugger_enabled = opts.debugger;
+        // no_std / bare-metal builds link no C runtime, hence no GC: the
+        // main prologue must not reference gobol_gc_register_root.
+        self.no_runtime = opts.runtime_c_path.is_none();
         self.entry_point = opts
             .entry_point
             .as_deref()
@@ -2771,10 +2798,11 @@ impl CraneliftBackend {
         // Export the entry point symbol so the linker accepts `-e`-style
         // custom entry functions (e.g. `_start` for kernels).
         if let Some(ep) = &opts.entry_point
-            && ep != "main" {
-                cmd.arg(format!("/ENTRY:{}", ep));
-                cmd.arg("/SUBSYSTEM:CONSOLE");
-            }
+            && ep != "main"
+        {
+            cmd.arg(format!("/ENTRY:{}", ep));
+            cmd.arg("/SUBSYSTEM:CONSOLE");
+        }
         for spec in &opts.link_specs {
             if spec.optional && !optional_link_available(spec, &opts.target) {
                 continue;
@@ -2883,9 +2911,10 @@ impl CraneliftBackend {
             cmd.args(["-T", script]);
         }
         if let Some(ep) = &opts.entry_point
-            && ep != "main" {
-                cmd.arg("-e").arg(ep);
-            }
+            && ep != "main"
+        {
+            cmd.arg("-e").arg(ep);
+        }
         for lib in &opts.link_libs {
             cmd.arg(format!("-l{}", lib));
         }
@@ -2977,15 +3006,16 @@ fn link_spec_args(spec: &LinkSpec, target: &str, msvc: bool) -> Vec<String> {
         library = library[3..].to_string();
     }
     if spec.rename.is_none()
-        && let Some(version) = &spec.version {
-            if target.contains("darwin") {
-                library.push('.');
-                library.push_str(version.split('.').next().unwrap_or(version));
-            } else if !target.contains("windows") {
-                library.push('.');
-                library.push_str(version);
-            }
+        && let Some(version) = &spec.version
+    {
+        if target.contains("darwin") {
+            library.push('.');
+            library.push_str(version.split('.').next().unwrap_or(version));
+        } else if !target.contains("windows") {
+            library.push('.');
+            library.push_str(version);
         }
+    }
     if spec.kind == "static" && library.ends_with(".a") {
         return vec![format!("-l:{}", library)];
     }
@@ -3361,9 +3391,10 @@ fn detect_linker(target: &str) -> Result<(std::path::PathBuf, LinkerKind), Strin
         // example from an MSYS/Git installation), which also exposes a
         // `link.exe` name on Windows.
         if let Ok(Some(tool)) = crate::toolchain::cc_discover(target)
-            && let Some(p) = msvc_linker_for_tool(&tool) {
-                return Ok((p, LinkerKind::MsvcLink));
-            }
+            && let Some(p) = msvc_linker_for_tool(&tool)
+        {
+            return Ok((p, LinkerKind::MsvcLink));
+        }
         // Fall back to the Rust toolchain's MSVC-compatible linker.
         let lld_link = bin_dir.join("lld-link.exe");
         if lld_link.exists() {

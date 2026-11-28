@@ -450,9 +450,7 @@ impl Environment {
                     current.push(ch);
                 }
                 '>' => {
-                    if depth > 0 {
-                        depth -= 1;
-                    }
+                    depth = depth.saturating_sub(1);
                     current.push(ch);
                 }
                 ',' if depth == 0 => {
@@ -539,35 +537,30 @@ impl Environment {
                 return Self::is_type_compatible(inner, ptr_inner);
             }
         }
-        if let DataType::Reference(inner) = target {
-            if let DataType::Reference(ref_inner) = source {
+        if let DataType::Reference(inner) = target
+            && let DataType::Reference(ref_inner) = source {
                 return Self::is_type_compatible(inner, ref_inner);
             }
-        }
-        if let DataType::Reference(inner) = source {
-            if let DataType::Pointer(ptr_inner) = target {
+        if let DataType::Reference(inner) = source
+            && let DataType::Pointer(ptr_inner) = target {
                 return Self::is_type_compatible(inner, ptr_inner);
             }
-        }
 
         // Array(T) is compatible with Struct("Vec") — Vec can be constructed from array
         if let DataType::Struct(name) = target {
-            if name == "Vec" {
-                if let DataType::Array(_) = source {
+            if name == "Vec"
+                && let DataType::Array(_) = source {
                     return true;
                 }
-            }
             if name.starts_with("Vec<") && *source == DataType::Struct("Vec".to_string()) {
                 return true;
             }
         }
-        if let DataType::Struct(name) = source {
-            if name == "Vec" {
-                if let DataType::Array(_) = target {
+        if let DataType::Struct(name) = source
+            && name == "Vec"
+                && let DataType::Array(_) = target {
                     return true;
                 }
-            }
-        }
         false
     }
 
@@ -676,5 +669,11 @@ impl Environment {
             }
         }
         symbols
+    }
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self::new()
     }
 }

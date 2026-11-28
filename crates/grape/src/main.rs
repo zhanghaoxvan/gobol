@@ -152,7 +152,7 @@ impl DependencySpec {
     fn local_name(&self) -> String {
         self.repo
             .split('/')
-            .last()
+            .next_back()
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.repo.clone())
     }
@@ -192,8 +192,8 @@ fn report_failed_deps() {
     if !Path::new(GRAPE_ERR).exists() {
         return;
     }
-    if let Ok(contents) = fs::read_to_string(GRAPE_ERR) {
-        if !contents.trim().is_empty() {
+    if let Ok(contents) = fs::read_to_string(GRAPE_ERR)
+        && !contents.trim().is_empty() {
             eprintln!(
                 "{}",
                 "The following dependencies failed to resolve:".red().bold()
@@ -202,7 +202,6 @@ fn report_failed_deps() {
                 eprintln!("  {}", line.red());
             }
         }
-    }
     let _ = fs::remove_file(GRAPE_ERR);
 }
 
@@ -638,13 +637,12 @@ fn parse_build_cli(args: &[String]) -> BuildCli {
             continue;
         }
         // `-O0` / `-O1` / `-O2` optimization levels.
-        if let Some(digits) = a.strip_prefix("-O") {
-            if !digits.is_empty() {
+        if let Some(digits) = a.strip_prefix("-O")
+            && !digits.is_empty() {
                 cli.opt_level = digits.parse::<usize>().ok();
                 i += 1;
                 continue;
             }
-        }
         match a.as_str() {
             "--" => after_dd = true,
             "--verbose" | "-v" => cli.verbose = true,
@@ -721,19 +719,17 @@ fn build_project(args: &[String], compile_only: bool) -> Result<()> {
 
     // Validate optimization levels up front: CLI -O and the [optimize]
     // section must be 0–2.
-    if let Some(lvl) = cli.opt_level {
-        if lvl > 2 {
+    if let Some(lvl) = cli.opt_level
+        && lvl > 2 {
             return Err(GrapeError::BadConfig(format!(
                 "invalid optimization level {} (must be 0, 1, or 2)",
                 lvl
             )));
         }
-    }
-    if let Some(opt) = &config.optimize {
-        if let Err(e) = opt.validate() {
+    if let Some(opt) = &config.optimize
+        && let Err(e) = opt.validate() {
             return Err(GrapeError::BadConfig(format!("[optimize] {}", e)));
         }
-    }
 
     let resolved = build_cfg.resolve(
         cli.target.as_deref(),
@@ -783,11 +779,10 @@ fn build_project(args: &[String], compile_only: bool) -> Result<()> {
 
     // Always include the std library path so that `import std` resolves
     // correctly regardless of where the project lives.
-    if let Some(std_path) = find_std_path() {
-        if !lib_paths.contains(&std_path) {
+    if let Some(std_path) = find_std_path()
+        && !lib_paths.contains(&std_path) {
             lib_paths.push(std_path);
         }
-    }
 
     if cli.verbose {
         println!("Project: {}", config.project.name);
@@ -826,14 +821,13 @@ fn build_project(args: &[String], compile_only: bool) -> Result<()> {
     // is a no-op for non-Windows targets, so Unix builds are untouched.
     let toolchain =
         gobol::toolchain::detect_for_target(&target_triple).map_err(GrapeError::CommandFailed)?;
-    if let Some(tc) = &toolchain {
-        if cli.verbose {
+    if let Some(tc) = &toolchain
+        && cli.verbose {
             println!(
                 "Toolchain: {:?} (extra link arg: {})",
                 tc.kind, tc.winsock_lib
             );
         }
-    }
 
     // Invoke gobol, translating the resolved build options into flags.
     let mut cmd = process::Command::new("gobol");
@@ -1048,7 +1042,7 @@ fn cmd_clean() -> Result<()> {
     // Cargo-style: nuke the whole `target/` dir (build artifacts,
     // intermediate .o/.obj, cached dependency packages).
     if target_dir().exists() {
-        fs::remove_dir_all(&target_dir()).map_err(GrapeError::Io)?;
+        fs::remove_dir_all(target_dir()).map_err(GrapeError::Io)?;
         println!("  Removed: {}", target_dir().display());
     }
 
@@ -1154,8 +1148,8 @@ fn update_lock_file(config: &GrapeToml) -> Result<()> {
 
     for (name, spec) in &config.dependencies {
         let local_path = spec.local_path();
-        if local_path.exists() {
-            if let Ok(commit) = get_current_commit(&local_path) {
+        if local_path.exists()
+            && let Ok(commit) = get_current_commit(&local_path) {
                 lock.packages.insert(
                     name.clone(),
                     LockedPackage {
@@ -1165,7 +1159,6 @@ fn update_lock_file(config: &GrapeToml) -> Result<()> {
                     },
                 );
             }
-        }
     }
 
     save_lock_file(&lock)
@@ -1175,15 +1168,14 @@ fn verify_lock_file(config: &GrapeToml) -> Result<()> {
     let lock = read_lock_file()?;
 
     for (name, spec) in &config.dependencies {
-        if let Some(locked) = lock.packages.get(name) {
-            if locked.tag != spec.tag {
+        if let Some(locked) = lock.packages.get(name)
+            && locked.tag != spec.tag {
                 println!(
                     " Warning: {} version mismatch (grape.toml: {}, grape.lock: {})",
                     name, spec.tag, locked.tag
                 );
                 println!("  Run 'grape update' to sync");
             }
-        }
     }
 
     Ok(())
@@ -1217,11 +1209,10 @@ fn resolve_dependencies(
 
         // Materialise into lib/<name>/
         let lib_dest = spec.lib_material_path();
-        if !lib_dest.exists() {
-            if let Err(e) = fs::create_dir_all(&lib_dest) {
+        if !lib_dest.exists()
+            && let Err(e) = fs::create_dir_all(&lib_dest) {
                 eprintln!("Warning: could not create {}: {}", lib_dest.display(), e);
             }
-        }
 
         // Recurse into sub-package
         let sub_toml = cache_path.join(GRAPE_TOML);
@@ -1267,7 +1258,7 @@ fn download_package(spec: &DependencySpec) -> Result<()> {
 
 fn clone_tag_shallow(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     let status = std::process::Command::new("git")
-        .args(&[
+        .args([
             "clone",
             "--depth",
             "1",
@@ -1315,7 +1306,7 @@ fn clone_tag_full(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     };
 
     let commit = repo.find_commit(commit_id).map_err(GrapeError::Git)?;
-    repo.reset(&commit.as_object(), ResetType::Hard, None)
+    repo.reset(commit.as_object(), ResetType::Hard, None)
         .map_err(GrapeError::Git)?;
 
     Ok(())
@@ -1335,7 +1326,7 @@ fn get_current_commit(repo_path: &Path) -> Result<String> {
 /// Check whether a tag exists on the remote without cloning.
 fn tag_exists_remote(spec: &DependencySpec) -> bool {
     let output = std::process::Command::new("git")
-        .args(&["ls-remote", "--tags", &spec.git_url(), &spec.tag])
+        .args(["ls-remote", "--tags", &spec.git_url(), &spec.tag])
         .output();
 
     match output {
@@ -1354,7 +1345,7 @@ fn tag_exists_remote(spec: &DependencySpec) -> bool {
 fn fetch_latest_tag(repo: &str) -> std::result::Result<String, String> {
     let git_url = format!("https://github.com/{}.git", repo);
     let output = std::process::Command::new("git")
-        .args(&["ls-remote", "--tags", "--refs", &git_url])
+        .args(["ls-remote", "--tags", "--refs", &git_url])
         .output()
         .map_err(|e| format!("git ls-remote failed: {}", e))?;
 
@@ -1408,7 +1399,7 @@ fn compare_tags(a: &str, b: &str) -> std::cmp::Ordering {
 /// Returns the *parent* directory of the `std/` folder so that
 /// `resolve_module_file("std")` can find `<path>/std/mod.gbl`.
 fn find_std_path() -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = (|| {
+    let candidates: Vec<PathBuf> = {
         let mut v = Vec::new();
 
         // 1. Explicit install roots. GOBOL_HOME is retained as a supported
@@ -1420,8 +1411,8 @@ fn find_std_path() -> Option<PathBuf> {
         }
 
         // 2. Relative to the grape executable
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent() {
                 if let Some(parent) = dir.parent() {
                     // Installed libraries live in ~/.gobol/lib/std.
                     let lib = parent.join("lib");
@@ -1444,7 +1435,6 @@ fn find_std_path() -> Option<PathBuf> {
                     v.push(p);
                 }
             }
-        }
 
         // 3. Relative to current working directory
         if let Ok(cwd) = std::env::current_dir() {
@@ -1454,15 +1444,14 @@ fn find_std_path() -> Option<PathBuf> {
             if cwd.join("lib").join("std").exists() {
                 v.push(cwd.join("lib"));
             }
-            if let Some(parent) = cwd.parent() {
-                if parent.join("std").exists() {
+            if let Some(parent) = cwd.parent()
+                && parent.join("std").exists() {
                     v.push(parent.to_path_buf());
                 }
-            }
         }
 
         v
-    })();
+    };
 
     candidates.into_iter().next()
 }

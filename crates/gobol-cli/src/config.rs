@@ -49,13 +49,13 @@ impl OptimizeConfig {
     /// levels). Returns an error message otherwise.
     pub fn validate(&self) -> Result<(), String> {
         let check = |level: Option<usize>| -> Result<(), String> {
-            if let Some(n) = level {
-                if n > 2 {
-                    return Err(format!(
-                        "invalid optimization level {} (must be 0, 1, or 2)",
-                        n
-                    ));
-                }
+            if let Some(n) = level
+                && n > 2
+            {
+                return Err(format!(
+                    "invalid optimization level {} (must be 0, 1, or 2)",
+                    n
+                ));
             }
             Ok(())
         };

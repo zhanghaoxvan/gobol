@@ -593,6 +593,12 @@ impl Program {
     }
 }
 
+impl Default for Program {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Attributable for Program {
     fn get_attributes(&self) -> &Vec<Attribute> {
         &self.attributes
@@ -632,6 +638,12 @@ impl Block {
 
     pub fn get_statements(&self) -> &Vec<Box<dyn Statement>> {
         &self.statements
+    }
+}
+
+impl Default for Block {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1617,6 +1629,12 @@ impl BreakStatement {
     }
 }
 
+impl Default for BreakStatement {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl_attributable!(BreakStatement);
 
 impl AstNode for BreakStatement {
@@ -1655,6 +1673,12 @@ impl ContinueStatement {
             attributes: Vec::new(),
             source_line: 0,
         }
+    }
+}
+
+impl Default for ContinueStatement {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -2459,6 +2483,12 @@ impl NullLiteral {
     }
 }
 
+impl Default for NullLiteral {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl_attributable!(NullLiteral);
 
 impl AstNode for NullLiteral {
@@ -2611,15 +2641,14 @@ impl FormatString {
                 }
                 if closed {
                     let var_name = var_name.trim();
-                    if !var_name.is_empty() {
-                        if let Some(e) = FormatString::parse_value(var_name) {
+                    if !var_name.is_empty()
+                        && let Some(e) = FormatString::parse_value(var_name) {
                             variables.push(VariablePosition {
                                 pos_in_value: start as i32,
                                 value: Some(e),
                                 attributes: Vec::new(),
                             });
                         }
-                    }
                 }
                 continue;
             }
@@ -2680,11 +2709,10 @@ impl FormatString {
                 break;
             }
         }
-        if is_number && !s.is_empty() {
-            if let Ok(val) = s.parse::<f64>() {
+        if is_number && !s.is_empty()
+            && let Ok(val) = s.parse::<f64>() {
                 return Some(Box::new(NumberLiteral::new(val)));
             }
-        }
         if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
             let content = &s[1..s.len() - 1];
             return Some(Box::new(StringLiteral::new(content)));
@@ -2707,8 +2735,8 @@ impl FormatString {
         }
 
         // 处理函数调用: callee(args)
-        if let Some((open_idx, close_idx)) = Self::find_matching_parens(expr) {
-            if close_idx == expr.len() - 1 {
+        if let Some((open_idx, close_idx)) = Self::find_matching_parens(expr)
+            && close_idx == expr.len() - 1 {
                 let callee_str = expr[..open_idx].trim();
                 let args_str = &expr[open_idx + 1..close_idx];
 
@@ -2723,7 +2751,6 @@ impl FormatString {
                 let args = Self::parse_arg_list(args_str);
                 return Some(Box::new(FunctionCall::new(Some(callee), args)));
             }
-        }
 
         // 二元运算符: 找到深度 0 处优先级最低、最靠右的运算符并在此切分
         // (左结合)。让 `@"{x + 1}"`、`@"{add(x + 1, y * 2)}"` 里的插值
@@ -2732,17 +2759,16 @@ impl FormatString {
         if let Some((op_start, op_end, op)) = Self::find_binary_split(expr) {
             let left = expr[..op_start].trim();
             let right = expr[op_end..].trim();
-            if !left.is_empty() && !right.is_empty() {
-                if let (Some(l), Some(r)) = (Self::parse_expression(left), Self::parse_value(right))
+            if !left.is_empty() && !right.is_empty()
+                && let (Some(l), Some(r)) = (Self::parse_expression(left), Self::parse_value(right))
                 {
                     return Some(Box::new(BinaryExpression::new(Some(l), &op, Some(r))));
                 }
-            }
         }
 
         // 处理数组索引
-        if let Some(last_bracket) = expr.rfind('[') {
-            if let Some(closing_bracket) = expr[last_bracket..].find(']') {
+        if let Some(last_bracket) = expr.rfind('[')
+            && let Some(closing_bracket) = expr[last_bracket..].find(']') {
                 let closing_pos = last_bracket + closing_bracket;
                 if closing_pos == expr.len() - 1 {
                     let array_part = &expr[..last_bracket];
@@ -2755,7 +2781,6 @@ impl FormatString {
                     return None;
                 }
             }
-        }
         // 处理成员访问
         if let Some(last_dot) = expr.rfind('.') {
             let object_part = &expr[..last_dot];
@@ -2773,12 +2798,11 @@ impl FormatString {
         if let Some(as_pos) = expr.rfind(" as ") {
             let lhs = &expr[..as_pos];
             let type_name = expr[as_pos + 4..].trim();
-            if !type_name.is_empty() && type_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                if let Some(lhs_expr) = Self::parse_expression(lhs) {
+            if !type_name.is_empty() && type_name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && let Some(lhs_expr) = Self::parse_expression(lhs) {
                     let tp: Box<dyn Type> = Box::new(BasicType::new(type_name));
                     return Some(Box::new(CastExpression::new(Some(lhs_expr), tp)));
                 }
-            }
         }
         // 标识符
         let valid_identifier = !expr.is_empty()
@@ -2879,23 +2903,20 @@ impl FormatString {
             }
             if depth == 0 && i > 0 && Self::prev_is_operand(expr, i) {
                 // Two-character operators first (==, !=, <=, >=).
-                if i + 1 < bytes.len() {
-                    if let Ok(s2) = std::str::from_utf8(&bytes[i..i + 2]) {
-                        if let Some(p) = Self::fmt_op_prec(s2) {
-                            if best.as_ref().map_or(true, |b| p <= b.0) {
+                if i + 1 < bytes.len()
+                    && let Ok(s2) = std::str::from_utf8(&bytes[i..i + 2])
+                        && let Some(p) = Self::fmt_op_prec(s2) {
+                            if best.as_ref().is_none_or(|b| p <= b.0) {
                                 best = Some((p, i, i + 2, s2.to_string()));
                             }
                             i += 2;
                             continue;
                         }
-                    }
-                }
                 let s1 = c.to_string();
-                if let Some(p) = Self::fmt_op_prec(&s1) {
-                    if best.as_ref().map_or(true, |b| p <= b.0) {
+                if let Some(p) = Self::fmt_op_prec(&s1)
+                    && best.as_ref().is_none_or(|b| p <= b.0) {
                         best = Some((p, i, i + 1, s1));
                     }
-                }
             }
             i += 1;
         }
@@ -2916,11 +2937,10 @@ impl FormatString {
                 ')' => depth -= 1,
                 ',' if depth == 0 => {
                     let arg = s[start..i].trim();
-                    if !arg.is_empty() {
-                        if let Some(expr) = Self::parse_value(arg) {
+                    if !arg.is_empty()
+                        && let Some(expr) = Self::parse_value(arg) {
                             args.push(expr);
                         }
-                    }
                     start = i + 1;
                 }
                 _ => {}
@@ -2928,11 +2948,10 @@ impl FormatString {
         }
 
         let arg = s[start..].trim();
-        if !arg.is_empty() {
-            if let Some(expr) = Self::parse_value(arg) {
+        if !arg.is_empty()
+            && let Some(expr) = Self::parse_value(arg) {
                 args.push(expr);
             }
-        }
 
         Some(args)
     }
@@ -2940,8 +2959,8 @@ impl FormatString {
     fn parse_new_in_format(rest: &str) -> Option<Box<dyn Expression>> {
         // "Point(1, 2)" or "Point"
         let rest = rest.trim();
-        if let Some((open_idx, close_idx)) = Self::find_matching_parens(rest) {
-            if close_idx == rest.len() - 1 {
+        if let Some((open_idx, close_idx)) = Self::find_matching_parens(rest)
+            && close_idx == rest.len() - 1 {
                 let type_name = rest[..open_idx].trim();
                 if type_name.is_empty()
                     || !type_name.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -2955,7 +2974,6 @@ impl FormatString {
                     args,
                 )));
             }
-        }
         // new Type (no args)
         let valid_identifier = !rest.is_empty()
             && (rest.chars().next().unwrap().is_alphabetic() || rest.starts_with('_'))

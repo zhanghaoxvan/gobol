@@ -1,3 +1,4 @@
+use clap::Parser;
 use colored::*;
 use gobol::ast_builder::AstBuilder;
 use gobol::ast_printer::AstPrinter;
@@ -208,26 +209,26 @@ fn find_runtime_c(lib_paths: &[String]) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidates = [
-                // Installed layout: ~/.gobol/bin/ → ~/.gobol/lib/std/
-                dir.join("..").join("lib").join("std").join("runtime.c"),
-                // Preferred: std/ next to workspace root (dev layout)
-                dir.join("..").join("..").join("std").join("runtime.c"),
-                // Legacy installed layout: ~/.gobol/bin/ → ~/.gobol/std/
-                dir.join("..").join("std").join("runtime.c"),
-                dir.join("std").join("runtime.c"),
-                // Installed layout: lib/runtime.c
-                dir.join("..").join("lib").join("runtime.c"),
-                dir.join("..").join("..").join("lib").join("runtime.c"),
-                dir.join("..").join("src").join("runtime.c"),
-                dir.join("runtime.c"),
-            ];
-            for c in &candidates {
-                if c.exists() {
-                    return Some(c.to_path_buf());
-                }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidates = [
+            // Installed layout: ~/.gobol/bin/ → ~/.gobol/lib/std/
+            dir.join("..").join("lib").join("std").join("runtime.c"),
+            // Preferred: std/ next to workspace root (dev layout)
+            dir.join("..").join("..").join("std").join("runtime.c"),
+            // Legacy installed layout: ~/.gobol/bin/ → ~/.gobol/std/
+            dir.join("..").join("std").join("runtime.c"),
+            dir.join("std").join("runtime.c"),
+            // Installed layout: lib/runtime.c
+            dir.join("..").join("lib").join("runtime.c"),
+            dir.join("..").join("..").join("lib").join("runtime.c"),
+            dir.join("..").join("src").join("runtime.c"),
+            dir.join("runtime.c"),
+        ];
+        for c in &candidates {
+            if c.exists() {
+                return Some(c.to_path_buf());
             }
         }
     }
@@ -250,208 +251,134 @@ fn get_source(file: &str) -> String {
     }
 }
 
-fn print_help() {
-    println!("Gobol - A statically compiled programming language");
-    println!();
-    println!("Usage:");
-    println!(
-        "  gobol build <file.gbl> [--debug|--release] [-o name] [--lib-path path]  Compile to binary"
-    );
-    println!(
-        "  gobol <file.gbl>                                                           Alias for 'gobol build <file> --debug'"
-    );
-    println!(
-        "  gobol --version                                                            Show version information"
-    );
-    println!(
-        "  gobol --help                                                               Show this help message"
-    );
-    println!();
-    println!("Options:");
-    println!("  --debug                  Debug build (default)");
-    println!("  --no-incremental         Disable the per-module IR cache");
-    println!("  --release                Release build (optimized)");
-    println!(
-        "  -O<n>                    Optimization level 0-2 (0=none, 1=speed, 2=speed_and_size)."
-    );
-    println!("                           Default: 0 for debug, 2 for release.");
-    println!("  -o <name>                Output binary name");
-    println!("  --verbose, -v            Enable verbose output");
-    println!("  --lib-path <path>        Add a library search path (can be used multiple times)");
-    println!(
-        "  --target <triple>        Cross-compile for a target triple (e.g. x86_64-pc-windows-msvc)"
-    );
-    println!("  --entry-point <name>     Custom entry symbol (default: main). When set to");
-    println!("                           anything else, a main() function is not required.");
-    println!("  --link-script <path>     Custom linker script (bare-metal / kernel builds)");
-    println!("  --no-std                 Don't link the C runtime (no_std / bare-metal)");
-    println!("  --no-main                Don't require a main() function (kernel entry)");
-    println!("  --debugger               Instrument statements for grape's interactive debugger");
-    println!(
-        "  --link-arg <lib>         Append a library base name to the link line (repeatable)."
-    );
-    println!(
-        "                           Formatted per linker: ws2_32 -> ws2_32.lib (MSVC) / -lws2_32 (cc)"
-    );
-    println!();
-    println!("Examples:");
-    println!(
-        "  gobol main.gbl                         Debug build (alias for 'gobol build main.gbl --debug')"
-    );
-    println!("  gobol build main.gbl                   Debug build");
-    println!("  gobol build main.gbl --release -o myapp  Release build, output ./myapp");
-    println!("  gobol build boot.gbl --target x86_64-pc-windows-msvc -o myapp");
-    println!(
-        "  gobol build boot.gbl --target aarch64-unknown-none --entry-point _start --link-script kernel.ld"
-    );
+/// The `gobol` command line: `gobol build <file.gbl> [options]` with the
+/// bare `gobol <file.gbl>` alias for a debug build.
+#[derive(Parser)]
+#[command(
+    name = "gobol",
+    bin_name = "gobol",
+    version,
+    about = "Gobol - A statically compiled programming language",
+    after_help = "\
+Examples:
+  gobol main.gbl                         Debug build (alias for 'gobol build main.gbl --debug')
+  gobol build main.gbl                   Debug build
+  gobol build main.gbl --release -o myapp  Release build, output ./myapp
+  gobol build boot.gbl --target x86_64-pc-windows-msvc -o myapp
+  gobol build boot.gbl --target aarch64-unknown-none --entry-point _start --link-script kernel.ld"
+)]
+struct Cli {
+    /// Source file to compile (`.gbl`). May be preceded by the literal
+    /// `build` keyword; a bare `gobol main.gbl` is an alias for
+    /// `gobol build main.gbl --debug`.
+    #[arg(value_name = "file.gbl")]
+    first: Option<String>,
+    /// Source file when the `build` keyword is given explicitly
+    /// (`gobol build <file.gbl>`).
+    #[arg(hide = true, value_name = "file.gbl")]
+    file: Option<String>,
+    /// Release build (optimized)
+    #[arg(long)]
+    release: bool,
+    /// Debug build (default). Mutually exclusive with --release.
+    #[arg(long, conflicts_with = "release")]
+    debug: bool,
+    /// Optimization level 0-2 (0=none, 1=speed, 2=speed_and_size).
+    /// Default: 0 for debug, 2 for release. `-O2` is the attached shorthand.
+    #[arg(short = 'O', long = "opt-level", value_name = "n")]
+    opt_level: Option<usize>,
+    /// Output binary name (default: the source file stem)
+    #[arg(short, long, value_name = "name")]
+    output: Option<String>,
+    /// Add a library search path (can be used multiple times; a single
+    /// value may hold comma-separated paths)
+    #[arg(long = "lib-path", value_name = "path", value_delimiter = ',')]
+    lib_path: Vec<String>,
+    /// Disable the per-module IR cache
+    #[arg(long)]
+    no_incremental: bool,
+    /// Stop after semantic analysis (parse + type-check only)
+    #[arg(long, hide = true)]
+    check: bool,
+    /// Enable verbose output
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    #[command(flatten)]
+    link: LinkCli,
 }
 
 /// Parsed cross-compilation / linking options gathered from CLI flags.
-#[derive(Clone)]
+#[derive(Clone, Default, clap::Args)]
 struct LinkCli {
+    /// Cross-compile for a target triple (e.g. x86_64-pc-windows-msvc)
+    #[arg(long, value_name = "triple")]
     target: Option<String>,
+    /// Custom entry symbol (default: main). When set to anything else, a
+    /// main() function is not required
+    #[arg(long, value_name = "name")]
     entry_point: Option<String>,
+    /// Custom linker script (bare-metal / kernel builds)
+    #[arg(long, value_name = "path")]
     link_script: Option<String>,
+    /// Don't link the C runtime (no_std / bare-metal)
+    #[arg(long)]
     no_std: bool,
+    /// Don't require a main() function (kernel entry)
+    #[arg(long)]
     no_main: bool,
+    /// Route allocations to the non-GC allocator (adds a file-level
+    /// `#![no_gc]` attribute)
+    #[arg(long)]
     no_gc: bool,
+    /// Instrument statements for grape's interactive debugger
+    #[arg(long)]
     debugger: bool,
     /// Extra library base names collected from repeatable `--link-arg <lib>`
     /// flags (e.g. `ws2_32`). These are appended to `LinkOptions::link_libs`
     /// and formatted per linker kind: `ws2_32.lib` for MSVC, `-lws2_32` for
     /// the cc-driver path. Lets the package manager (`grape`) inject Windows
     /// system libraries that the C runtime transitively needs.
+    #[arg(long = "link-arg", value_name = "lib")]
     link_args: Vec<String>,
-}
-
-impl Default for LinkCli {
-    fn default() -> Self {
-        Self {
-            target: None,
-            entry_point: None,
-            link_script: None,
-            no_std: false,
-            no_main: false,
-            no_gc: false,
-            debugger: false,
-            link_args: Vec::new(),
-        }
-    }
 }
 
 fn append_install_lib_paths(lib_paths: &mut Vec<String>, install_dir: &Path) {
     for path in [install_dir.join("lib"), install_dir.to_path_buf()] {
-        if path.join("std").is_dir() {
-            if let Some(path) = path.to_str() {
-                lib_paths.push(path.to_string());
-            }
+        if path.join("std").is_dir()
+            && let Some(path) = path.to_str()
+        {
+            lib_paths.push(path.to_string());
         }
     }
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let cli = Cli::parse();
 
-    let is_version = args.iter().any(|s| s == "--version");
-    let is_help = args.iter().any(|s| s == "--help");
+    let is_verbose = cli.verbose;
+    let is_check_only = cli.check;
+    let incremental_enabled = !cli.no_incremental;
 
-    if is_help {
-        print_help();
-        return;
-    }
-    if is_version {
-        println!("Gobol 0.2.0");
-        return;
-    }
+    // The first positional is either the literal `build` keyword or, in the
+    // bare alias form, the source file itself; a trailing positional is
+    // ignored, just as in the old hand-rolled parser.
+    let (has_build_subcommand, filename) = match cli.first.as_deref() {
+        Some("build") => (true, cli.file.clone()),
+        Some(bare) => (false, Some(bare.to_string())),
+        None => (false, cli.file.clone()),
+    };
 
-    let is_verbose = args.iter().any(|s| s == "--verbose" || s == "-v");
-    let is_check_only = args.iter().any(|s| s == "--check");
-    let incremental_enabled = !args.iter().any(|arg| arg == "--no-incremental");
-
-    let mut build_mode = BuildMode::Debug;
-    let mut out_name: Option<String> = None;
-    let mut lib_paths_from_cli: Vec<String> = Vec::new();
-    let mut link_cli = LinkCli::default();
+    // `--release` selects the optimized build; `--debug` (mutually exclusive
+    // with it via clap) is the explicit default.
+    let mut build_mode = match (cli.release, cli.debug) {
+        (true, _) => BuildMode::Release,
+        (_, _) => BuildMode::Debug,
+    };
+    let out_name = cli.output.clone();
+    let lib_paths_from_cli = cli.lib_path.clone();
+    let mut link_cli = cli.link;
     // Optimization level from `-O0`/`-O1`/`-O2` / `--opt-level N`.
-    let mut opt_level: Option<usize> = None;
-
-    let mut i = 1;
-    let mut filename: Option<String> = None;
-    let mut has_build_subcommand = false;
-
-    while i < args.len() {
-        if args[i] == "--lib-path" && i + 1 < args.len() {
-            let paths_str = &args[i + 1];
-            for p in paths_str.split(',') {
-                if !p.is_empty() {
-                    lib_paths_from_cli.push(p.to_string());
-                }
-            }
-            i += 2;
-        } else if args[i] == "-o" && i + 1 < args.len() {
-            out_name = Some(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "--target" && i + 1 < args.len() {
-            link_cli.target = Some(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "--entry-point" && i + 1 < args.len() {
-            link_cli.entry_point = Some(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "--link-script" && i + 1 < args.len() {
-            link_cli.link_script = Some(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "--link-arg" && i + 1 < args.len() {
-            // Repeatable: `--link-arg ws2_32` may appear multiple times.
-            // Each value is a library base name (no `-l`/`.lib` suffix);
-            // the backend formats it per linker kind.
-            link_cli.link_args.push(args[i + 1].clone());
-            i += 2;
-        } else if args[i] == "--no-std" {
-            link_cli.no_std = true;
-            i += 1;
-        } else if args[i] == "--no-main" {
-            link_cli.no_main = true;
-            i += 1;
-        } else if args[i] == "--no-gc" {
-            link_cli.no_gc = true;
-            i += 1;
-        } else if args[i] == "--debugger" {
-            link_cli.debugger = true;
-            i += 1;
-        } else if args[i] == "--release" {
-            build_mode = BuildMode::Release;
-            i += 1;
-        } else if args[i] == "--debug" {
-            build_mode = BuildMode::Debug;
-            i += 1;
-        } else if args[i] == "--opt-level" && i + 1 < args.len() {
-            opt_level = match args[i + 1].parse::<usize>() {
-                Ok(n) => Some(n),
-                Err(_) => None,
-            };
-            i += 2;
-        } else if let Some(digits) = args[i].strip_prefix("-O") {
-            // -O0 / -O1 / -O2
-            opt_level = digits.parse::<usize>().ok();
-            i += 1;
-        } else if matches!(args[i].as_str(), "--verbose" | "-v" | "--no-incremental") {
-            i += 1;
-        } else if args[i].starts_with("-") {
-            i += 1;
-        } else {
-            if filename.is_none() {
-                if args[i] == "build" && !has_build_subcommand {
-                    has_build_subcommand = true;
-                    i += 1;
-                } else {
-                    filename = Some(args[i].clone());
-                    i += 1;
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
+    let opt_level = cli.opt_level;
 
     // Effective target: CLI --target, else host. no_std is implied for
     // bare-metal triples unless explicitly overridden.
@@ -572,10 +499,10 @@ fn main() {
         if let Some(p) = parent.join("lib").to_str() {
             lib_paths.push(p.to_string());
         }
-        if let Some(grandparent) = parent.parent() {
-            if let Some(p) = grandparent.join("lib").to_str() {
-                lib_paths.push(p.to_string());
-            }
+        if let Some(grandparent) = parent.parent()
+            && let Some(p) = grandparent.join("lib").to_str()
+        {
+            lib_paths.push(p.to_string());
         }
     }
 
@@ -585,44 +512,44 @@ fn main() {
 
     lib_paths.push("std".to_string());
 
-    if let Ok(exe_path) = env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            // target/release/  →  target/std  (installed layout)
+    if let Ok(exe_path) = env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        // target/release/  →  target/std  (installed layout)
+        if let Some(p) = exe_dir
+            .parent()
+            .map(|d| d.join("std"))
+            .and_then(|d| d.to_str().map(|s| s.to_string()))
+        {
+            lib_paths.push(p);
+            // Also add the parent so `import std;` can find std/mod.gbl
+            if let Some(pp) = exe_dir
+                .parent()
+                .and_then(|d| d.to_str().map(|s| s.to_string()))
+            {
+                lib_paths.push(pp);
+            }
+            // Installed layout with lib/: ~/.gobol/bin/gobol → ~/.gobol/lib
+            // (std/mod.gbl lives at <install>/lib/std/mod.gbl)
             if let Some(p) = exe_dir
                 .parent()
-                .map(|d| d.join("std"))
+                .map(|d| d.join("lib"))
                 .and_then(|d| d.to_str().map(|s| s.to_string()))
             {
                 lib_paths.push(p);
-                // Also add the parent so `import std;` can find std/mod.gbl
-                if let Some(pp) = exe_dir
-                    .parent()
-                    .and_then(|d| d.to_str().map(|s| s.to_string()))
-                {
-                    lib_paths.push(pp);
-                }
-                // Installed layout with lib/: ~/.gobol/bin/gobol → ~/.gobol/lib
-                // (std/mod.gbl lives at <install>/lib/std/mod.gbl)
-                if let Some(p) = exe_dir
-                    .parent()
-                    .map(|d| d.join("lib"))
-                    .and_then(|d| d.to_str().map(|s| s.to_string()))
-                {
-                    lib_paths.push(p);
-                }
             }
-            // target/release/  →  <workspace>/std  (dev builds)
-            if let Some(workspace) = exe_dir.parent().and_then(|d| d.parent()) {
-                if let Some(p) = workspace.join("std").to_str().map(|s| s.to_string()) {
-                    lib_paths.push(p);
-                }
-                if let Some(p) = workspace.to_str().map(|s| s.to_string()) {
-                    lib_paths.push(p);
-                }
-            }
-            if let Some(p) = exe_dir.join("std").to_str().map(|s| s.to_string()) {
+        }
+        // target/release/  →  <workspace>/std  (dev builds)
+        if let Some(workspace) = exe_dir.parent().and_then(|d| d.parent()) {
+            if let Some(p) = workspace.join("std").to_str().map(|s| s.to_string()) {
                 lib_paths.push(p);
             }
+            if let Some(p) = workspace.to_str().map(|s| s.to_string()) {
+                lib_paths.push(p);
+            }
+        }
+        if let Some(p) = exe_dir.join("std").to_str().map(|s| s.to_string()) {
+            lib_paths.push(p);
         }
     }
 

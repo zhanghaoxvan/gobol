@@ -396,7 +396,7 @@ impl CraneliftBackend {
                         .func_ids
                         .get(&sym)
                         .ok_or_else(|| format!("missing function id for '{}'", sym))?;
-                    let fref = self.module.declare_func_in_func(fid, &mut bcx.func);
+                    let fref = self.module.declare_func_in_func(fid, bcx.func);
                     let call = bcx.ins().call(fref, &all_args);
                     return Ok(self.call_result(
                         bcx,
@@ -466,13 +466,12 @@ impl CraneliftBackend {
         // Try arity 0..=16 to find a declared symbol for this function name.
         // Function references don't carry arity info, so probe common arities.
         for arity in 0..=32usize {
-            if let Some(sym) = self.resolve_func_symbol(name, arity) {
-                if let Some(fid) = self.func_ids.get(&sym) {
-                    let fref = self.module.declare_func_in_func(*fid, &mut bcx.func);
+            if let Some(sym) = self.resolve_func_symbol(name, arity)
+                && let Some(fid) = self.func_ids.get(&sym) {
+                    let fref = self.module.declare_func_in_func(*fid, bcx.func);
                     let addr = bcx.ins().func_addr(types::I64, fref);
                     return Ok(addr);
                 }
-            }
         }
         Err(format!(
             "cannot take address of unknown function '{}'",
@@ -505,10 +504,10 @@ impl CraneliftBackend {
         let arity = arg_vals.len();
 
         // 如果 callee 是 FuncRef，根据实际参数个数解析重载
-        if let IRExpr::FuncRef(name) = callee {
-            if let Some(sym) = self.resolve_func_symbol(name, arity) {
-                if let Some(fid) = self.func_ids.get(&sym) {
-                    let fref = self.module.declare_func_in_func(*fid, &mut bcx.func);
+        if let IRExpr::FuncRef(name) = callee
+            && let Some(sym) = self.resolve_func_symbol(name, arity)
+                && let Some(fid) = self.func_ids.get(&sym) {
+                    let fref = self.module.declare_func_in_func(*fid, bcx.func);
                     let call = bcx.ins().call(fref, &arg_vals);
                     let results = bcx.inst_results(call);
                     if results.is_empty() {
@@ -517,8 +516,6 @@ impl CraneliftBackend {
                         return Ok(results[0]);
                     }
                 }
-            }
-        }
 
         let callee_val = self.translate_expr(bcx, callee)?;
         let callee_type = self.type_resolver.infer_type(callee);
@@ -636,7 +633,7 @@ impl CraneliftBackend {
         self.declare_import(&stub_sym, sig);
 
         let fid = self.func_ids[&stub_sym];
-        let fref = self.module.declare_func_in_func(fid, &mut bcx.func);
+        let fref = self.module.declare_func_in_func(fid, bcx.func);
         let call = bcx.ins().call(fref, arg_vals);
         Ok(self.call_result(bcx, call, return_type))
     }
@@ -670,11 +667,10 @@ impl CraneliftBackend {
             let struct_name = owner.rsplit("::").next().unwrap_or(owner);
             if let Some(rt) = self.struct_intrinsic_runtime(struct_name, method) {
                 let fret = self.type_resolver.func_return_type(func);
-                if struct_name == "TcpStream" || struct_name == "TcpListener" {
-                    if let Some(kind) = self.net_intrinsic_kind(method, &fret) {
+                if (struct_name == "TcpStream" || struct_name == "TcpListener")
+                    && let Some(kind) = self.net_intrinsic_kind(method, &fret) {
                         return self.translate_net_intrinsic(bcx, rt, kind, None, arg_vals);
                     }
-                }
                 if matches!(fret, DataType::None_) {
                     self.call_runtime(bcx, rt, arg_vals);
                     return Ok(bcx.ins().iconst(types::I64, 0));
@@ -699,14 +695,13 @@ impl CraneliftBackend {
                 }
             }
         };
-        if let Some(sym) = self.func_symbols.get(&(lookup_name.clone(), arity)) {
-            if let Some(fid) = self.func_ids.get(sym) {
+        if let Some(sym) = self.func_symbols.get(&(lookup_name.clone(), arity))
+            && let Some(fid) = self.func_ids.get(sym) {
                 let fret = self.type_resolver.func_return_type(&lookup_name);
-                let fref = self.module.declare_func_in_func(*fid, &mut bcx.func);
+                let fref = self.module.declare_func_in_func(*fid, bcx.func);
                 let call = bcx.ins().call(fref, arg_vals);
                 return Ok(self.call_result(bcx, call, fret));
             }
-        }
         // Unknown function: evaluate args for side effects, return 0.
         Ok(bcx.ins().iconst(types::I64, 0))
     }
@@ -728,8 +723,8 @@ impl CraneliftBackend {
 
         // Struct constructor / static methods: Type::new(...) or Type::method(...)
         // Must be BEFORE the qualified function check so we can allocate self
-        if let IRExpr::Variable(name) = object {
-            if self.type_resolver.has_struct(name) {
+        if let IRExpr::Variable(name) = object
+            && self.type_resolver.has_struct(name) {
                 let full = format!("{}::{}", name, method);
                 // For constructors (new), allocate self and pass it as the first arg
                 if method == "new" {
@@ -737,7 +732,6 @@ impl CraneliftBackend {
                 }
                 return self.translate_call(bcx, &full, args);
             }
-        }
 
         // Qualified function call via . notation (backward compat): module.func(args)
         // e.g., m.add(5, 3) where m is an alias for an imported module
@@ -946,15 +940,15 @@ impl CraneliftBackend {
         // These are dispatched to C runtime before falling through to
         // the regular user-function lookup (which would find the bodyless
         // intrinsic declaration and return 0).
-        if let DataType::Struct(sname) = &obj_ty {
-            if let Some(rt) = self.struct_intrinsic_runtime(sname, method) {
+        if let DataType::Struct(sname) = &obj_ty
+            && let Some(rt) = self.struct_intrinsic_runtime(sname, method) {
                 let obj_val = self.translate_expr(bcx, object)?;
                 let arg_vals = self.translate_args(bcx, args)?;
                 let ret_ty = self
                     .type_resolver
                     .func_return_type(&format!("{}::{}", sname, method));
-                if sname == "TcpStream" || sname == "TcpListener" {
-                    if let Some(kind) = self.net_intrinsic_kind(method, &ret_ty) {
+                if (sname == "TcpStream" || sname == "TcpListener")
+                    && let Some(kind) = self.net_intrinsic_kind(method, &ret_ty) {
                         return self.translate_net_intrinsic(
                             bcx,
                             rt,
@@ -963,7 +957,6 @@ impl CraneliftBackend {
                             &arg_vals,
                         );
                     }
-                }
                 let mut vals = vec![obj_val];
                 vals.extend(arg_vals);
                 if matches!(ret_ty, DataType::None_) {
@@ -972,7 +965,6 @@ impl CraneliftBackend {
                 }
                 return Ok(self.call_runtime(bcx, rt, &vals));
             }
-        }
 
         // Instance method call: obj.method(args) -> StructName_method(obj, args...)
         if let DataType::Struct(sname) = &obj_ty {
@@ -981,9 +973,9 @@ impl CraneliftBackend {
             let mut vals = vec![obj_val];
             vals.append(&mut self.translate_args(bcx, args)?);
             // Instance method: arity = vals.len() (includes implicit self)
-            if let Some(sym) = self.resolve_struct_method_symbol(sname, method, vals.len()) {
-                if let Some(fid) = self.func_ids.get(sym) {
-                    let fref = self.module.declare_func_in_func(*fid, &mut bcx.func);
+            if let Some(sym) = self.resolve_struct_method_symbol(sname, method, vals.len())
+                && let Some(fid) = self.func_ids.get(sym) {
+                    let fref = self.module.declare_func_in_func(*fid, bcx.func);
                     let call = bcx.ins().call(fref, &vals);
                     return Ok(self.call_result(
                         bcx,
@@ -991,7 +983,6 @@ impl CraneliftBackend {
                         self.type_resolver.func_return_type(&full),
                     ));
                 }
-            }
         }
 
         // Module call: io.println(...) etc. — fall back to builtin check.
@@ -1100,7 +1091,7 @@ impl CraneliftBackend {
                     vals.push(fd);
                 }
                 vals.extend_from_slice(arg_vals);
-                return Ok(self.call_runtime(bcx, rt, &vals));
+                Ok(self.call_runtime(bcx, rt, &vals))
             }
             Result_(_payload) => {
                 // Allocate a scratch slot for the C `char **err_msg` out-param.

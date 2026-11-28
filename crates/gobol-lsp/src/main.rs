@@ -609,7 +609,7 @@ fn import_module_token_positions(tokens: &[Token]) -> std::collections::HashSet<
 }
 
 /// Look up a symbol declared exactly at (line, col).
-fn find_symbol_at<'a>(symbols: &'a [SymbolEntry], line: i32, col: i32) -> Option<&'a SymbolEntry> {
+fn find_symbol_at(symbols: &[SymbolEntry], line: i32, col: i32) -> Option<&SymbolEntry> {
     symbols.iter().find(|s| s.line == line && s.col == col)
 }
 
@@ -927,11 +927,10 @@ fn classify_ident(
         return (type_index(SemanticTokenType::TYPE), 0);
     }
     // 3. Module qualifier before `::` (e.g. `io::println`, `Vec::new`).
-    if let Some(next) = tokens.get(i + 1) {
-        if next.r#type == TokenType::Operator && next.value == "::" {
+    if let Some(next) = tokens.get(i + 1)
+        && next.r#type == TokenType::Operator && next.value == "::" {
             return (type_index(SemanticTokenType::NAMESPACE), 0);
         }
-    }
     // 4. Capitalized identifier not matched above is a type reference.
     if is_capitalized(&t.value) {
         return (type_index(SemanticTokenType::TYPE), 0);
@@ -952,11 +951,10 @@ fn classify_ident(
         return (type_index(SemanticTokenType::FUNCTION), 0);
     }
     // 5. Identifier directly followed by `(` is a function call.
-    if let Some(next) = tokens.get(i + 1) {
-        if next.value == "(" {
+    if let Some(next) = tokens.get(i + 1)
+        && next.value == "(" {
             return (type_index(SemanticTokenType::FUNCTION), 0);
         }
-    }
     // 6. Everything else is a variable reference.
     (type_index(SemanticTokenType::VARIABLE), 0)
 }
@@ -1407,8 +1405,8 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                     } else {
                         false
                     };
-                    if let Some(name_tok) = tokens.get(j + 1) {
-                        if name_tok.r#type == TokenType::Identifier {
+                    if let Some(name_tok) = tokens.get(j + 1)
+                        && name_tok.r#type == TokenType::Identifier {
                             let type_info = find_return_type(tokens, j);
                             let kind = if is_static {
                                 SymKind::StaticFunc
@@ -1428,11 +1426,10 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                             });
                             extract_parameters(tokens, j, &mut symbols);
                         }
-                    }
                 }
                 "struct" => {
-                    if let Some(name_tok) = tokens.get(i + 1) {
-                        if name_tok.r#type == TokenType::Identifier {
+                    if let Some(name_tok) = tokens.get(i + 1)
+                        && name_tok.r#type == TokenType::Identifier {
                             symbols.push(SymbolEntry {
                                 name: name_tok.value.clone(),
                                 kind: SymKind::Struct,
@@ -1445,11 +1442,10 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                                 deprecated_msg: find_deprecated_before(tokens, i),
                             });
                         }
-                    }
                 }
                 "enum" => {
-                    if let Some(name_tok) = tokens.get(i + 1) {
-                        if name_tok.r#type == TokenType::Identifier {
+                    if let Some(name_tok) = tokens.get(i + 1)
+                        && name_tok.r#type == TokenType::Identifier {
                             let enum_name = name_tok.value.clone();
                             symbols.push(SymbolEntry {
                                 name: enum_name.clone(),
@@ -1465,11 +1461,10 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                             // Scan enum body for variants
                             scan_enum_variants(tokens, i, &enum_name, &mut symbols);
                         }
-                    }
                 }
                 "type" => {
-                    if let Some(name_tok) = tokens.get(i + 1) {
-                        if name_tok.r#type == TokenType::Identifier {
+                    if let Some(name_tok) = tokens.get(i + 1)
+                        && name_tok.r#type == TokenType::Identifier {
                             let type_info = find_type_alias_rhs(tokens, i);
                             symbols.push(SymbolEntry {
                                 name: name_tok.value.clone(),
@@ -1483,11 +1478,10 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                                 deprecated_msg: None,
                             });
                         }
-                    }
                 }
                 "var" | "val" => {
-                    if let Some(name_tok) = tokens.get(i + 1) {
-                        if name_tok.r#type == TokenType::Identifier {
+                    if let Some(name_tok) = tokens.get(i + 1)
+                        && name_tok.r#type == TokenType::Identifier {
                             let type_info = find_var_type(tokens, i);
                             symbols.push(SymbolEntry {
                                 name: name_tok.value.clone(),
@@ -1501,11 +1495,10 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                                 deprecated_msg: None,
                             });
                         }
-                    }
                 }
                 "import" => {
-                    if let Some(name_tok) = tokens.get(i + 1) {
-                        if name_tok.r#type == TokenType::Identifier {
+                    if let Some(name_tok) = tokens.get(i + 1)
+                        && name_tok.r#type == TokenType::Identifier {
                             symbols.push(SymbolEntry {
                                 name: name_tok.value.clone(),
                                 kind: SymKind::Import,
@@ -1518,13 +1511,12 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                                 deprecated_msg: None,
                             });
                         }
-                    }
                 }
                 "from" => {
                     // `from module import member1, member2, ...;`
                     // Index the module as Import, and each member as Function.
-                    if let Some(name_tok) = tokens.get(i + 1) {
-                        if name_tok.r#type == TokenType::Identifier {
+                    if let Some(name_tok) = tokens.get(i + 1)
+                        && name_tok.r#type == TokenType::Identifier {
                             symbols.push(SymbolEntry {
                                 name: name_tok.value.clone(),
                                 kind: SymKind::Import,
@@ -1567,7 +1559,6 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                                 j += 1;
                             }
                         }
-                    }
                 }
                 "extern" => {
                     // `extern "C" { ... }` body functions
@@ -1577,9 +1568,9 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
             }
         }
         // "trait" is an identifier in the lexer
-        if tok.r#type == TokenType::Identifier && tok.value == "trait" {
-            if let Some(name_tok) = tokens.get(i + 1) {
-                if name_tok.r#type == TokenType::Identifier {
+        if tok.r#type == TokenType::Identifier && tok.value == "trait"
+            && let Some(name_tok) = tokens.get(i + 1)
+                && name_tok.r#type == TokenType::Identifier {
                     symbols.push(SymbolEntry {
                         name: name_tok.value.clone(),
                         kind: SymKind::Trait,
@@ -1592,8 +1583,6 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                         deprecated_msg: find_deprecated_before(tokens, i),
                     });
                 }
-            }
-        }
         // "impl" — extract methods defined in impl blocks
         if tok.r#type == TokenType::Keyword && tok.value == "impl" {
             let mut j = i + 1;
@@ -1614,8 +1603,8 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                 }
                 j += 1;
             }
-            if let Some(ref sname) = struct_name {
-                if j < tokens.len() && tokens[j].value == "{" {
+            if let Some(ref sname) = struct_name
+                && j < tokens.len() && tokens[j].value == "{" {
                     let mut depth = 1i32;
                     let mut k = j + 1;
                     while k < tokens.len() && depth > 0 {
@@ -1628,11 +1617,11 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                         }
                         if depth > 0 {
                             // static func
-                            if t.r#type == TokenType::Keyword && t.value == "static" {
-                                if let Some(nt) = tokens.get(k + 1) {
-                                    if nt.value == "func" {
-                                        if let Some(name_tok) = tokens.get(k + 2) {
-                                            if name_tok.r#type == TokenType::Identifier {
+                            if t.r#type == TokenType::Keyword && t.value == "static"
+                                && let Some(nt) = tokens.get(k + 1)
+                                    && nt.value == "func"
+                                        && let Some(name_tok) = tokens.get(k + 2)
+                                            && name_tok.r#type == TokenType::Identifier {
                                                 let type_info = find_return_type(tokens, k + 1);
                                                 symbols.push(SymbolEntry {
                                                     name: name_tok.value.clone(),
@@ -1647,14 +1636,10 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                                                 });
                                                 extract_parameters(tokens, k + 1, &mut symbols);
                                             }
-                                        }
-                                    }
-                                }
-                            }
                             // normal func method
-                            if t.r#type == TokenType::Keyword && t.value == "func" {
-                                if let Some(name_tok) = tokens.get(k + 1) {
-                                    if name_tok.r#type == TokenType::Identifier {
+                            if t.r#type == TokenType::Keyword && t.value == "func"
+                                && let Some(name_tok) = tokens.get(k + 1)
+                                    && name_tok.r#type == TokenType::Identifier {
                                         let type_info = find_return_type(tokens, k);
                                         symbols.push(SymbolEntry {
                                             name: name_tok.value.clone(),
@@ -1669,13 +1654,10 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
                                         });
                                         extract_parameters(tokens, k, &mut symbols);
                                     }
-                                }
-                            }
                         }
                         k += 1;
                     }
                 }
-            }
         }
         i += 1;
     }
@@ -1761,13 +1743,12 @@ fn scan_extern_block(tokens: &[Token], extern_idx: usize, symbols: &mut Vec<Symb
     // Skip `extern "C"` (or `extern "name"`)
     let mut j = extern_idx + 1;
     // Skip linkage string if present
-    if let Some(t) = tokens.get(j) {
-        if matches!(t.r#type, TokenType::String | TokenType::FormatString)
-            || t.value.starts_with('"')
+    if let Some(t) = tokens.get(j)
+        && (matches!(t.r#type, TokenType::String | TokenType::FormatString)
+            || t.value.starts_with('"'))
         {
             j += 1;
         }
-    }
     if j >= tokens.len() || tokens[j].value != "{" {
         return;
     }
@@ -1782,9 +1763,9 @@ fn scan_extern_block(tokens: &[Token], extern_idx: usize, symbols: &mut Vec<Symb
             if depth == 0 {
                 break;
             }
-        } else if depth == 1 && t.r#type == TokenType::Keyword && t.value == "func" {
-            if let Some(name_tok) = tokens.get(j + 1) {
-                if name_tok.r#type == TokenType::Identifier {
+        } else if depth == 1 && t.r#type == TokenType::Keyword && t.value == "func"
+            && let Some(name_tok) = tokens.get(j + 1)
+                && name_tok.r#type == TokenType::Identifier {
                     let type_info = find_return_type(tokens, j);
                     symbols.push(SymbolEntry {
                         name: name_tok.value.clone(),
@@ -1799,8 +1780,6 @@ fn scan_extern_block(tokens: &[Token], extern_idx: usize, symbols: &mut Vec<Symb
                     });
                     extract_parameters(tokens, j, symbols);
                 }
-            }
-        }
         j += 1;
     }
 }
@@ -1893,8 +1872,8 @@ fn find_type_alias_rhs(tokens: &[Token], type_idx: usize) -> Option<String> {
 }
 
 fn find_var_type(tokens: &[Token], var_idx: usize) -> Option<String> {
-    if let Some(name_tok) = tokens.get(var_idx + 1) {
-        if name_tok.r#type == TokenType::Identifier {
+    if let Some(name_tok) = tokens.get(var_idx + 1)
+        && name_tok.r#type == TokenType::Identifier {
             let mut j = var_idx + 2;
             if j < tokens.len() && tokens[j].value == ":" {
                 j += 1;
@@ -1920,7 +1899,6 @@ fn find_var_type(tokens: &[Token], var_idx: usize) -> Option<String> {
                 }
             }
         }
-    }
     None
 }
 
@@ -2634,8 +2612,8 @@ fn brace_folding_ranges(tokens: &[Token]) -> Vec<FoldingRange> {
         let t = &tokens[i];
         if t.value == "{" {
             stack.push(i);
-        } else if t.value == "}" {
-            if let Some(open) = stack.pop() {
+        } else if t.value == "}"
+            && let Some(open) = stack.pop() {
                 let open_tok = &tokens[open];
                 let start_line = (open_tok.line as u32).saturating_sub(1);
                 let end_line = (t.line as u32).saturating_sub(1);
@@ -2650,7 +2628,6 @@ fn brace_folding_ranges(tokens: &[Token]) -> Vec<FoldingRange> {
                     });
                 }
             }
-        }
         i += 1;
     }
     ranges
@@ -2699,11 +2676,10 @@ fn infer_expr_type(
         // Return type of a call — current-document signatures/func_types
         // first, then (when a backend is supplied) imported modules.
         let ret_type = |func_name: &str| -> Option<String> {
-            if let Some(sig) = state.signatures.get(func_name) {
-                if let Some(rt) = &sig.return_type {
+            if let Some(sig) = state.signatures.get(func_name)
+                && let Some(rt) = &sig.return_type {
                     return Some(rt.clone());
                 }
-            }
             if let Some(rt) = state.func_types.get(func_name) {
                 return Some(rt.clone());
             }
@@ -2725,19 +2701,16 @@ fn infer_expr_type(
                 if rt.is_some() {
                     return rt;
                 }
-                if is_call {
-                    if let (Some(lsp), Some(uri)) = (lsp, uri) {
-                        if let Some(sig) = lsp.imported_method_signature(uri, &module, m) {
+                if is_call
+                    && let (Some(lsp), Some(uri)) = (lsp, uri)
+                        && let Some(sig) = lsp.imported_method_signature(uri, &module, m) {
                             return sig.return_type.or(Some("unknown".to_string()));
                         }
-                    }
-                }
                 if is_call {
-                    if let (Some(lsp), Some(uri)) = (lsp, uri) {
-                        if let Some(sig) = lsp.imported_signature(uri, &module, m) {
+                    if let (Some(lsp), Some(uri)) = (lsp, uri)
+                        && let Some(sig) = lsp.imported_signature(uri, &module, m) {
                             return sig.return_type.or(Some("unknown".to_string()));
                         }
-                    }
                     return Some("unknown".to_string());
                 }
             }
@@ -2948,11 +2921,10 @@ fn source_in_comment(source: &str, line: usize, col: usize) -> bool {
             return true;
         }
     }
-    if let Some(sc) = line_cmts.get(&line) {
-        if col >= *sc {
+    if let Some(sc) = line_cmts.get(&line)
+        && col >= *sc {
             return true;
         }
-    }
     false
 }
 
@@ -3059,8 +3031,8 @@ fn build_lib_paths(file_path: &str, workspace_roots: &[PathBuf]) -> Vec<String> 
 
     paths.push("std".to_string());
 
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent() {
             // target/debug/std, target/release/std
             if let Some(p) = exe_dir.join("std").to_str().map(|s| s.to_string()) {
                 paths.push(p);
@@ -3093,7 +3065,6 @@ fn build_lib_paths(file_path: &str, workspace_roots: &[PathBuf]) -> Vec<String> 
                 paths.push(p);
             }
         }
-    }
 
     if let Ok(install_dir) = std::env::var("GOBOL_INSTALL_DIR") {
         // lib_paths entries must point at the *parent* of the std/ directory so
@@ -3664,8 +3635,7 @@ impl LanguageServer for GobolLsp {
                     .parent
                     .as_deref()
                     .and_then(|parent| state.module_imported(parent))
-                {
-                    if let Some((_n, _m, imported_kind, imported_ty, _u, _l, _c, doc)) =
+                    && let Some((_n, _m, imported_kind, imported_ty, _u, _l, _c, doc)) =
                         self.resolve_imported_symbol(&uri, &token.value).await
                     {
                         let imported_signature =
@@ -3686,7 +3656,6 @@ impl LanguageServer for GobolLsp {
                             symbol.deprecated_msg.as_deref(),
                         );
                     }
-                }
                 text
             }
             // Cross-file fallback: the token may be a function/type defined in a
@@ -3728,8 +3697,7 @@ impl LanguageServer for GobolLsp {
         if let Some(qualifier) = self
             .find_qualifier_before_colon_colon(&uri, pos.position)
             .await
-        {
-            if let Some((_name, module, kind, ty, _file, _line, _col, doc)) = self
+            && let Some((_name, module, kind, ty, _file, _line, _col, doc)) = self
                 .resolve_qualified_symbol(&uri, &qualifier, &token.value)
                 .await
             {
@@ -3752,7 +3720,6 @@ impl LanguageServer for GobolLsp {
                     None,
                 );
             }
-        }
 
         Ok(Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
@@ -3800,14 +3767,12 @@ impl LanguageServer for GobolLsp {
         if let Some(qualifier) = self
             .find_qualifier_before_colon_colon(&uri, pos.position)
             .await
-        {
-            if let Some(loc) = self
+            && let Some(loc) = self
                 .goto_qualified_symbol(&uri, &qualifier, &token.value)
                 .await
             {
                 return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
             }
-        }
 
         // 1. Definition in this document, nearest scope first — a local hides
         //    a same-named function or method, just as in hover.
@@ -3826,14 +3791,12 @@ impl LanguageServer for GobolLsp {
                 if let Some(qualifier) = self
                     .find_qualifier_before_colon_colon(&uri, pos.position)
                     .await
-                {
-                    if let Some(loc) = self
+                    && let Some(loc) = self
                         .goto_qualified_symbol(&uri, &qualifier, &token.value)
                         .await
                     {
                         return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
                     }
-                }
             }
             let line = (sym.line as u32).saturating_sub(1);
             let col = sym.col as u32;
@@ -4052,9 +4015,9 @@ impl LanguageServer for GobolLsp {
 
             // All references of `old` inside the module file (if it isn't an
             // open document already covered by pass 1). Add them when absent.
-            let file_path = uri_to_path(&file_uri.to_string());
-            if !self.documents.read().await.contains_key(file_uri.as_str()) {
-                if let Ok(src) = std::fs::read_to_string(&file_path) {
+            let file_path = uri_to_path(file_uri.as_ref());
+            if !self.documents.read().await.contains_key(file_uri.as_str())
+                && let Ok(src) = std::fs::read_to_string(&file_path) {
                     let mut lexer = Lexer::new(&src);
                     let mut toks: Vec<Token> = Vec::new();
                     loop {
@@ -4067,7 +4030,6 @@ impl LanguageServer for GobolLsp {
                     let entry = changes.entry(file_uri).or_default();
                     entry.extend(collect(&toks));
                 }
-            }
         }
 
         if changes.is_empty() {
@@ -4121,11 +4083,10 @@ impl LanguageServer for GobolLsp {
 
         // Don't trigger code completion inside a comment (line `//` or block
         // `/* ... */`) — it would disturb the user while writing prose.
-        if let Some(state) = self.documents.read().await.get(&uri) {
-            if self.is_in_comment(state, pos) {
+        if let Some(state) = self.documents.read().await.get(&uri)
+            && self.is_in_comment(state, pos) {
                 return Ok(None);
             }
-        }
 
         // Check for `::` qualifier (e.g., `io::` or `Point::`)
         let qualifier = self.find_qualifier_before_colon_colon(&uri, pos).await;
@@ -4337,8 +4298,8 @@ impl LanguageServer for GobolLsp {
                 SymKind::Function
                 | SymKind::StaticFunc
                 | SymKind::TypeAlias
-                | SymKind::ExternFn => {
-                    if sym.parent.is_none() {
+                | SymKind::ExternFn
+                    if sym.parent.is_none() => {
                         top_level.push(DocumentSymbol {
                             name: sym.name.clone(),
                             detail: sym.type_info.clone(),
@@ -4351,7 +4312,6 @@ impl LanguageServer for GobolLsp {
                             deprecated: None,
                         });
                     }
-                }
                 _ => {}
             }
         }
@@ -4368,8 +4328,8 @@ impl LanguageServer for GobolLsp {
             let range = Range::new(Position::new(line, col), Position::new(line, end_col));
             match sym.kind {
                 SymKind::Method | SymKind::StaticFunc | SymKind::EnumVariant => {
-                    if let Some(&idx) = container_idx.get(&parent) {
-                        if let Some(children) = top_level[idx].children.as_mut() {
+                    if let Some(&idx) = container_idx.get(&parent)
+                        && let Some(children) = top_level[idx].children.as_mut() {
                             children.push(DocumentSymbol {
                                 name: sym.name.clone(),
                                 detail: sym
@@ -4385,7 +4345,6 @@ impl LanguageServer for GobolLsp {
                                 deprecated: None,
                             });
                         }
-                    }
                 }
                 _ => {}
             }
@@ -4547,15 +4506,15 @@ impl GobolLsp {
             }
 
             // `var name = expr` → type hint after `name`.
-            if t.r#type == TokenType::Keyword && (t.value == "var" || t.value == "val") {
-                if let Some(name_tok) = tokens.get(i + 1) {
-                    if name_tok.r#type == TokenType::Identifier {
-                        if let Some(eq) = tokens.get(i + 2) {
-                            if eq.value == "=" {
+            if t.r#type == TokenType::Keyword && (t.value == "var" || t.value == "val")
+                && let Some(name_tok) = tokens.get(i + 1)
+                    && name_tok.r#type == TokenType::Identifier
+                        && let Some(eq) = tokens.get(i + 2)
+                            && eq.value == "=" {
                                 // skip explicit type `var x: T =`
                                 let has_explicit = self.var_has_explicit_type(tokens, i);
-                                if !has_explicit {
-                                    if let Some(ty) =
+                                if !has_explicit
+                                    && let Some(ty) =
                                         infer_expr_type(tokens, i + 3, state, Some(self), Some(uri))
                                     {
                                         hints.push(mk_inlay_hint(
@@ -4567,12 +4526,7 @@ impl GobolLsp {
                                             InlayHintKind::TYPE,
                                         ));
                                     }
-                                }
                             }
-                        }
-                    }
-                }
-            }
 
             // Call argument: `callee(arg, ...)` → parameter name hints.
             // Skip when this identifier is a *declaration* name (function /
@@ -4581,12 +4535,11 @@ impl GobolLsp {
             // parameter inlay hints.
             if t.r#type == TokenType::Identifier {
                 let after = tokens.get(i + 1).map(|x| x.value.clone());
-                if after.as_deref() == Some("(") && !is_declaration_call_paren(tokens, i) {
-                    if let Some(sig) = self.signature_at_index(uri, state, i) {
+                if after.as_deref() == Some("(") && !is_declaration_call_paren(tokens, i)
+                    && let Some(sig) = self.signature_at_index(uri, state, i) {
                         let arg_edits = argument_position_hints(tokens, i, &sig);
                         hints.extend(arg_edits);
                     }
-                }
             }
 
             i += 1;
@@ -4680,7 +4633,7 @@ impl GobolLsp {
                 if defs.iter().any(|d| d.0 == name) {
                     let uri_u = url::Url::parse(&format!("file://{}", uri_to_path(uri)))
                         .unwrap_or_else(|_| path_to_uri(uri));
-                    return Some(build_import_from_action(&uri_u, &module, &name, state));
+                    return Some(build_import_from_action(&uri_u, module, &name, state));
                 }
             }
         }
@@ -4702,11 +4655,10 @@ impl GobolLsp {
         // isn't async here; reuse imported_module_names_async via block_on not
         // available. Instead scan symbols for Import names directly.
         for sym in &state.symbols {
-            if sym.kind == SymKind::Import {
-                if let Some(sig) = self.imported_signature(uri, &sym.name, name) {
+            if sym.kind == SymKind::Import
+                && let Some(sig) = self.imported_signature(uri, &sym.name, name) {
                     return Some(sig);
                 }
-            }
         }
         None
     }
@@ -4842,16 +4794,13 @@ impl GobolLsp {
             if t.line == target_line && t.col <= target_col {
                 // Consider cursor either in the middle of first `:`, just after `:`, or before second `:`
                 // Case: tokens[i] = `:`, tokens[i+1] = `:`, with target_col in [tokens[i].col, tokens[i+1].col + 1)
-                if t.value == ":" {
-                    if i + 1 < tokens.len()
+                if t.value == ":"
+                    && i + 1 < tokens.len()
                         && tokens[i + 1].value == ":"
                         && target_col <= tokens[i + 1].col + 1
-                    {
-                        if i >= 1 && tokens[i - 1].r#type == TokenType::Identifier {
+                        && i >= 1 && tokens[i - 1].r#type == TokenType::Identifier {
                             return Some(tokens[i - 1].value.clone());
                         }
-                    }
-                }
             }
         }
         // Fallback: scan the source line for `ident::` pattern ending <= target_col
@@ -4973,8 +4922,8 @@ impl GobolLsp {
             let state_guard = self.documents.read().await;
             if let Some(state) = state_guard.get(uri) {
                 for sym in &state.symbols {
-                    if let Some(ref parent) = sym.parent {
-                        if parent == qualifier && seen.insert(sym.name.clone()) {
+                    if let Some(ref parent) = sym.parent
+                        && parent == qualifier && seen.insert(sym.name.clone()) {
                             let detail = if let Some(ref ty) = sym.type_info {
                                 format!("{}::{} → {}", parent, sym.name, ty)
                             } else {
@@ -4987,7 +4936,6 @@ impl GobolLsp {
                                 ..Default::default()
                             });
                         }
-                    }
                 }
             }
         }
@@ -5022,14 +4970,13 @@ impl GobolLsp {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("gbl") {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if path.extension().and_then(|s| s.to_str()) == Some("gbl")
+                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                             let label = stem.to_string();
                             if !result.iter().any(|(n, _)| n == &label) {
                                 result.push((label, format!("module (from {})", lp)));
                             }
                         }
-                    }
                 }
             }
         }

@@ -92,6 +92,12 @@ impl AstPrinter {
     }
 }
 
+impl Default for AstPrinter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AstVisitor for AstPrinter {
     fn visit_ast_node(&mut self, _node: &dyn AstNode) {
         self.print_indent();

@@ -360,24 +360,21 @@ impl TypeResolver {
                 ..
             } => {
                 let obj_ty = self.infer_type(object);
-                if method == "take" {
-                    if let Some(payload_ty) = self.net_result_payload_type(object) {
+                if method == "take"
+                    && let Some(payload_ty) = self.net_result_payload_type(object) {
                         return payload_ty;
                     }
-                }
                 if method == "add"
                     && (self.contains_str(object) || args.iter().any(|arg| self.contains_str(arg)))
                 {
                     return DataType::Str;
                 }
                 // Struct constructor: Type::new(...)
-                if method == "new" {
-                    if let IRExpr::Variable(name) = object.as_ref() {
-                        if self.has_struct(name) {
+                if method == "new"
+                    && let IRExpr::Variable(name) = object.as_ref()
+                        && self.has_struct(name) {
                             return DataType::Struct(name.clone());
                         }
-                    }
-                }
                 // Intrinsic arithmetic methods on primitive types
                 if let Some(rt) = self.intrinsic_method_return_type(method, &obj_ty) {
                     return rt;
@@ -516,6 +513,12 @@ impl TypeResolver {
             }
             _ => false,
         }
+    }
+}
+
+impl Default for TypeResolver {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1429,7 +1432,7 @@ impl CraneliftBackend {
                 // return).
                 let current_block = bcx.current_block();
                 let last_inst = current_block.and_then(|block| bcx.func.layout.last_inst(block));
-                let current_terminated = last_inst.map_or(false, |inst| {
+                let current_terminated = last_inst.is_some_and(|inst| {
                     let opcode = bcx.func.dfg.insts[inst].opcode();
                     opcode.is_terminator() || format!("{:?}", opcode).contains("return")
                 });
@@ -1499,7 +1502,7 @@ impl CraneliftBackend {
                 let current_block = bcx.current_block();
                 let current_terminated = current_block
                     .and_then(|block| bcx.func.layout.last_inst(block))
-                    .map_or(false, |inst| {
+                    .is_some_and(|inst| {
                         bcx.func.dfg.insts[inst].opcode().is_terminator()
                     });
                 if current_block.is_some() && !current_terminated {
@@ -1621,7 +1624,7 @@ impl CraneliftBackend {
                 });
             }
         }
-        Ok(self.translate_expr(bcx, object)?)
+        self.translate_expr(bcx, object)
     }
 
     fn translate_struct_literal(
@@ -1687,15 +1690,14 @@ impl CraneliftBackend {
             return Ok(self.byte_array_to_string(bcx, v));
         }
         // Cast struct -> str: call StructName_convert_str(self).
-        if matches!(target, DataType::Str) {
-            if let DataType::Struct(name) = &src {
+        if matches!(target, DataType::Str)
+            && let DataType::Struct(name) = &src {
                 let full = format!("{}::convert_str", name);
                 // convert_str(self) → arity = 1
                 if self.func_symbols.contains_key(&(full.clone(), 1)) {
-                    return self.translate_call(bcx, &full, &[expr.clone()]);
+                    return self.translate_call(bcx, &full, std::slice::from_ref(expr));
                 }
             }
-        }
         Ok(match (&src, target) {
             (DataType::Int, DataType::Float) => bcx.ins().fcvt_from_sint(types::F64, v),
             (DataType::Float, DataType::Int) => bcx.ins().fcvt_to_sint(types::I64, v),
@@ -1921,7 +1923,7 @@ impl CraneliftBackend {
         args: &[ir::Value],
     ) -> ir::Value {
         let fid = self.func_ids[name];
-        let fref = self.module.declare_func_in_func(fid, &mut bcx.func);
+        let fref = self.module.declare_func_in_func(fid, bcx.func);
         let mut word_args = Vec::with_capacity(args.len());
         for (index, &arg) in args.iter().enumerate() {
             let expects_i8 = (name == "gobol_tcp_bind" && index == 3)
@@ -1998,7 +2000,7 @@ impl CraneliftBackend {
             self.string_data.insert(key, data_id);
             data_id
         };
-        let global = self.module.declare_data_in_func(data_id, &mut bcx.func);
+        let global = self.module.declare_data_in_func(data_id, bcx.func);
         bcx.ins().symbol_value(types::I64, global)
     }
 
@@ -2045,14 +2047,14 @@ impl CraneliftBackend {
         let data_id = self.global_vars.get(name).map(|g| g.0).unwrap_or_else(|| {
             // Shouldn't happen: force a dummy slot so compilation continues.
             eprintln!("internal: missing global slot for {}", name);
-            let dummy = self
+            
+            self
                 .module
                 .declare_data("gbl_missing", Linkage::Local, false, false)
                 .map_err(|e| eprintln!("{}", e))
-                .unwrap();
-            dummy
+                .unwrap()
         });
-        let global = self.module.declare_data_in_func(data_id, &mut bcx.func);
+        let global = self.module.declare_data_in_func(data_id, bcx.func);
         bcx.ins().symbol_value(types::I64, global)
     }
 
@@ -2194,14 +2196,14 @@ impl CraneliftBackend {
             DataType::Unknown => {
                 // array: allocate an empty one
                 let fid = self.func_ids["gobol_array_new"];
-                let fref = self.module.declare_func_in_func(fid, &mut bcx.func);
+                let fref = self.module.declare_func_in_func(fid, bcx.func);
                 let call = bcx.ins().call(fref, &[]);
                 bcx.inst_results(call)[0]
             }
             DataType::Array(_) => {
                 // array: allocate an empty one (size info lost, caller should set init)
                 let fid = self.func_ids["gobol_array_new"];
-                let fref = self.module.declare_func_in_func(fid, &mut bcx.func);
+                let fref = self.module.declare_func_in_func(fid, bcx.func);
                 let call = bcx.ins().call(fref, &[]);
                 bcx.inst_results(call)[0]
             }
@@ -2442,7 +2444,7 @@ impl CraneliftBackend {
             LinkerKind::CcDriver => Self::link_cc_driver(
                 &linker,
                 &obj_path,
-                &opts,
+                opts,
                 &final_output,
                 has_stubs,
                 &stubs_src_path,
@@ -2450,12 +2452,12 @@ impl CraneliftBackend {
             LinkerKind::MsvcLink => Self::link_msvc(
                 &linker,
                 &obj_path,
-                &opts,
+                opts,
                 &final_output,
                 has_stubs,
                 &stubs_src_path,
             ),
-            LinkerKind::BareLd => Self::link_bare_metal(&linker, &obj_path, &opts, &final_output),
+            LinkerKind::BareLd => Self::link_bare_metal(&linker, &obj_path, opts, &final_output),
         };
 
         // The object file (and the C stubs source) are deliberately KEPT:
@@ -2768,12 +2770,11 @@ impl CraneliftBackend {
         }
         // Export the entry point symbol so the linker accepts `-e`-style
         // custom entry functions (e.g. `_start` for kernels).
-        if let Some(ep) = &opts.entry_point {
-            if ep != "main" {
+        if let Some(ep) = &opts.entry_point
+            && ep != "main" {
                 cmd.arg(format!("/ENTRY:{}", ep));
                 cmd.arg("/SUBSYSTEM:CONSOLE");
             }
-        }
         for spec in &opts.link_specs {
             if spec.optional && !optional_link_available(spec, &opts.target) {
                 continue;
@@ -2828,7 +2829,7 @@ impl CraneliftBackend {
         // honours these, so `ws2_32.lib` and the CRT libs resolve even
         // when the env var is missing or wrong.
         for (k, v) in &tool.env {
-            if k.to_ascii_lowercase() == "lib" {
+            if k.eq_ignore_ascii_case("lib") {
                 let lib_str = v.to_string_lossy();
                 for dir in lib_str.split(';') {
                     let trimmed = dir.trim();
@@ -2881,11 +2882,10 @@ impl CraneliftBackend {
         if let Some(script) = &opts.link_script {
             cmd.args(["-T", script]);
         }
-        if let Some(ep) = &opts.entry_point {
-            if ep != "main" {
+        if let Some(ep) = &opts.entry_point
+            && ep != "main" {
                 cmd.arg("-e").arg(ep);
             }
-        }
         for lib in &opts.link_libs {
             cmd.arg(format!("-l{}", lib));
         }
@@ -2976,8 +2976,8 @@ fn link_spec_args(spec: &LinkSpec, target: &str, msvc: bool) -> Vec<String> {
     if target.contains("darwin") && library.starts_with("lib") {
         library = library[3..].to_string();
     }
-    if spec.rename.is_none() {
-        if let Some(version) = &spec.version {
+    if spec.rename.is_none()
+        && let Some(version) = &spec.version {
             if target.contains("darwin") {
                 library.push('.');
                 library.push_str(version.split('.').next().unwrap_or(version));
@@ -2986,7 +2986,6 @@ fn link_spec_args(spec: &LinkSpec, target: &str, msvc: bool) -> Vec<String> {
                 library.push_str(version);
             }
         }
-    }
     if spec.kind == "static" && library.ends_with(".a") {
         return vec![format!("-l:{}", library)];
     }
@@ -3361,11 +3360,10 @@ fn detect_linker(target: &str) -> Result<(std::path::PathBuf, LinkerKind), Strin
         // PATH search can select GNU's unrelated `link` utility (for
         // example from an MSYS/Git installation), which also exposes a
         // `link.exe` name on Windows.
-        if let Ok(Some(tool)) = crate::toolchain::cc_discover(target) {
-            if let Some(p) = msvc_linker_for_tool(&tool) {
+        if let Ok(Some(tool)) = crate::toolchain::cc_discover(target)
+            && let Some(p) = msvc_linker_for_tool(&tool) {
                 return Ok((p, LinkerKind::MsvcLink));
             }
-        }
         // Fall back to the Rust toolchain's MSVC-compatible linker.
         let lld_link = bin_dir.join("lld-link.exe");
         if lld_link.exists() {

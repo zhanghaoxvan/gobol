@@ -101,8 +101,8 @@ impl AstVisitor for SemanticAnalyzer {
         // already been loaded. Otherwise defer to validate_trait_impls()
         // which runs after all modules are loaded (the first pass already
         // queued this block in pending_trait_impls).
-        if let Some(trait_name) = node.get_trait_name() {
-            if let Some(trait_info) = self.lookup_trait(trait_name) {
+        if let Some(trait_name) = node.get_trait_name()
+            && let Some(trait_info) = self.lookup_trait(trait_name) {
                 let impl_methods: HashMap<String, Vec<usize>> = node
                     .get_items()
                     .iter()
@@ -140,7 +140,6 @@ impl AstVisitor for SemanticAnalyzer {
                 }
             }
             // Trait not loaded yet — validate_trait_impls() will handle it.
-        }
 
         let prev_impl = self.current_impl_struct.clone();
         let prev_generic = self.current_generic_params.clone();
@@ -458,20 +457,16 @@ impl AstVisitor for SemanticAnalyzer {
         let prev_impl = self.current_impl_struct.clone();
         // If this is a top-level function with `self: StructType` parameter,
         // set current_impl_struct so that field access (_data, _cap, _len) works.
-        if self.current_impl_struct.is_none() {
-            if let Some(params) = node.get_parameters() {
-                if let Some(first_param) = params.first() {
-                    if first_param.get_name() == "self" {
-                        if let Some(tp) = first_param.get_type() {
+        if self.current_impl_struct.is_none()
+            && let Some(params) = node.get_parameters()
+                && let Some(first_param) = params.first()
+                    && first_param.get_name() == "self"
+                        && let Some(tp) = first_param.get_type() {
                             let type_name = tp.get_name();
                             if self.struct_fields.contains_key(type_name) {
                                 self.current_impl_struct = Some(type_name.to_string());
                             }
                         }
-                    }
-                }
-            }
-        }
         // Set generic params BEFORE type resolution
         // Merge function-level generics with existing (e.g., impl-block-level) generics
         let prev_generic_params = self.current_generic_params.clone();
@@ -529,15 +524,14 @@ impl AstVisitor for SemanticAnalyzer {
             // Check if last statement is a tail expression (implicit return)
             let stmts = body.get_statements();
             if let Some(last) = stmts.last() {
-                if let Some(es) = last.as_any().downcast_ref::<ExpressionStatement>() {
-                    if es.tail
-                        || es.get_expression().map_or(false, |expr| {
+                if let Some(es) = last.as_any().downcast_ref::<ExpressionStatement>()
+                    && (es.tail
+                        || es.get_expression().is_some_and(|expr| {
                             expr.as_any().downcast_ref::<MatchExpression>().is_some()
-                        })
+                        }))
                     {
                         has_tail_expr = true;
                     }
-                }
                 // Also treat if/match/block expressions as implicit returns
                 if last.as_any().downcast_ref::<IfStatement>().is_some()
                     || last.as_any().downcast_ref::<MatchExpression>().is_some()
@@ -547,15 +541,14 @@ impl AstVisitor for SemanticAnalyzer {
             }
         }
 
-        if !Attribute::has_attr(node.get_attributes(), "intrinsic") {
-            if return_type != DataType::None_ && !self.has_return_statement && !has_tail_expr {
+        if !Attribute::has_attr(node.get_attributes(), "intrinsic")
+            && return_type != DataType::None_ && !self.has_return_statement && !has_tail_expr {
                 self.error(&format!(
                     "Function '{}' must return a value of type {}",
                     self.current_function,
                     data_type_to_string(return_type)
                 ));
             }
-        }
 
         self.env.exit_scope();
 
@@ -616,7 +609,7 @@ impl AstVisitor for SemanticAnalyzer {
         let param_type = self.get_data_type_from_ast(node.get_type());
 
         // Array parameters are always mutable (reference type)
-        let is_array = node.get_type().map_or(false, |t| {
+        let is_array = node.get_type().is_some_and(|t| {
             t.as_type_any().downcast_ref::<ArrayType>().is_some()
         });
         let is_reference = matches!(param_type, DataType::Reference(_));
@@ -627,11 +620,10 @@ impl AstVisitor for SemanticAnalyzer {
         self.env
             .declare_variable(param_name, &stored_type, is_array || is_reference);
         // Mark as array if the parameter type is an array
-        if is_array {
-            if let Some(sym) = self.env.lookup_symbol_mut(param_name) {
+        if is_array
+            && let Some(sym) = self.env.lookup_symbol_mut(param_name) {
                 sym.is_array = true;
             }
-        }
         #[cfg(debug_assertions)]
         println!(
             "    Parameter: {} : {}",
@@ -658,8 +650,8 @@ impl AstVisitor for SemanticAnalyzer {
         let is_mut = node.get_keyword() == "var";
 
         // Check for array type
-        if let Some(tp) = node.get_type() {
-            if let Some(_array_type) = tp.as_type_any().downcast_ref::<ArrayType>() {
+        if let Some(tp) = node.get_type()
+            && let Some(_array_type) = tp.as_type_any().downcast_ref::<ArrayType>() {
                 let mut constant_sizes: Vec<i32> = Vec::new();
                 let mut expr_sizes: Vec<Box<dyn Expression>> = Vec::new();
                 let mut all_constant = true;
@@ -712,7 +704,6 @@ impl AstVisitor for SemanticAnalyzer {
 
                 return;
             }
-        }
 
         // Normal variable
         let declared_type = self.get_data_type_from_ast(node.get_type());
@@ -823,7 +814,7 @@ impl AstVisitor for SemanticAnalyzer {
                     if let Some(id) = iter_expr.as_any().downcast_ref::<crate::ast::Identifier>() {
                         self.env
                             .lookup_symbol(id.get_name())
-                            .map_or(false, |s| s.is_array)
+                            .is_some_and(|s| s.is_array)
                     } else {
                         false
                     }
@@ -925,14 +916,12 @@ impl AstVisitor for SemanticAnalyzer {
         }
 
         // Check for bare struct field access inside an impl block
-        if let Some(ref struct_name) = self.current_impl_struct {
-            if let Some(fields) = self.struct_fields.get(struct_name) {
-                if let Some(field_type) = fields.get(name) {
+        if let Some(ref struct_name) = self.current_impl_struct
+            && let Some(fields) = self.struct_fields.get(struct_name)
+                && let Some(field_type) = fields.get(name) {
                     self.type_stack.push(field_type.clone());
                     return;
                 }
-            }
-        }
 
         // Look up: bare name first (local vars/params shadow module-level),
         // then module-prefixed name (for module-level functions).
@@ -989,12 +978,11 @@ impl AstVisitor for SemanticAnalyzer {
                 self.type_stack.push(symbol.data_type.clone());
                 return;
             }
-            if let Some((variant_names, _)) = self.enum_info.get(&candidate) {
-                if variant_names.iter().any(|name| name == &member) {
+            if let Some((variant_names, _)) = self.enum_info.get(&candidate)
+                && variant_names.iter().any(|name| name == &member) {
                     self.type_stack.push(DataType::Struct(candidate.clone()));
                     return;
                 }
-            }
         }
 
         // A bare enum variant like `Option::None` or `Color::Red` is a value,
@@ -1004,14 +992,12 @@ impl AstVisitor for SemanticAnalyzer {
         // checks compare against `Option<T>`, not the base name `Option`.
         if let Some(last_path) = node.get_path().last() {
             let enum_key = last_path.split('<').next().unwrap_or(last_path).to_string();
-            if let Some((variant_names, _)) = self.enum_info.get(&enum_key) {
-                if variant_names.iter().any(|name| name == &member) {
-                    if !last_path.is_empty() {
+            if let Some((variant_names, _)) = self.enum_info.get(&enum_key)
+                && variant_names.iter().any(|name| name == &member)
+                    && !last_path.is_empty() {
                         self.type_stack.push(DataType::Struct(last_path.clone()));
                         return;
                     }
-                }
-            }
         }
 
         if let Some(sym) = self.env.lookup_symbol(&member) {
@@ -1123,15 +1109,13 @@ impl AstVisitor for SemanticAnalyzer {
                 if let Some(id) = left.as_any().downcast_ref::<Identifier>() {
                     let name = id.get_name();
                     // Check if it's a struct field in the current impl block
-                    if let Some(ref struct_name) = self.current_impl_struct {
-                        if let Some(fields) = self.struct_fields.get(struct_name) {
-                            if fields.contains_key(name) {
+                    if let Some(ref struct_name) = self.current_impl_struct
+                        && let Some(fields) = self.struct_fields.get(struct_name)
+                            && fields.contains_key(name) {
                                 is_assignable = true;
                             }
-                        }
-                    }
-                    if !is_assignable {
-                        if let Some(sym) = self.env.lookup_symbol(name) {
+                    if !is_assignable
+                        && let Some(sym) = self.env.lookup_symbol(name) {
                             if sym.is_mut || matches!(sym.data_type, DataType::Reference(_)) {
                                 is_assignable = true;
                             } else {
@@ -1141,11 +1125,10 @@ impl AstVisitor for SemanticAnalyzer {
                                 ));
                             }
                         }
-                    }
                 } else if let Some(unary) = left.as_any().downcast_ref::<UnaryExpression>() {
                     if unary.get_operator() == "*" {
                         is_assignable = matches!(left_type, DataType::Unknown)
-                            || unary.get_operand().map_or(false, |operand| {
+                            || unary.get_operand().is_some_and(|operand| {
                                 operand.accept(self);
                                 matches!(self.type_stack.pop(), Some(DataType::Pointer(_)))
                             });
@@ -1155,19 +1138,14 @@ impl AstVisitor for SemanticAnalyzer {
                     }
                 } else if let Some(member) = left.as_any().downcast_ref::<MemberAccess>() {
                     // Check for self.field assignment inside impl block
-                    if let Some(obj) = member.get_object() {
-                        if let Some(obj_id) = obj.as_any().downcast_ref::<Identifier>() {
-                            if obj_id.get_name() == "self" {
-                                if let Some(ref struct_name) = self.current_impl_struct {
-                                    if let Some(fields) = self.struct_fields.get(struct_name) {
-                                        if fields.contains_key(member.get_member()) {
+                    if let Some(obj) = member.get_object()
+                        && let Some(obj_id) = obj.as_any().downcast_ref::<Identifier>()
+                            && obj_id.get_name() == "self"
+                                && let Some(ref struct_name) = self.current_impl_struct
+                                    && let Some(fields) = self.struct_fields.get(struct_name)
+                                        && fields.contains_key(member.get_member()) {
                                             is_assignable = true;
                                         }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 } else if let Some(arr_idx) = left.as_any().downcast_ref::<ArrayIndex>() {
                     // Walk nested array indices
                     let mut array: &dyn Expression = arr_idx as &dyn Expression;
@@ -1182,10 +1160,10 @@ impl AstVisitor for SemanticAnalyzer {
                     // Check if the base is a struct field (e.g., _data in impl block)
                     let is_struct_field_array =
                         if let Some(arr_id) = array.as_any().downcast_ref::<Identifier>() {
-                            self.current_impl_struct.as_ref().map_or(false, |s| {
+                            self.current_impl_struct.as_ref().is_some_and(|s| {
                                 self.struct_fields
                                     .get(s)
-                                    .map_or(false, |f| f.contains_key(arr_id.get_name()))
+                                    .is_some_and(|f| f.contains_key(arr_id.get_name()))
                             })
                         } else {
                             false
@@ -1193,8 +1171,8 @@ impl AstVisitor for SemanticAnalyzer {
 
                     if is_struct_field_array {
                         is_assignable = true;
-                    } else if let Some(arr_id) = array.as_any().downcast_ref::<Identifier>() {
-                        if let Some(sym) = self.env.lookup_symbol(arr_id.get_name()) {
+                    } else if let Some(arr_id) = array.as_any().downcast_ref::<Identifier>()
+                        && let Some(sym) = self.env.lookup_symbol(arr_id.get_name()) {
                             if !sym.is_mut {
                                 self.error(&format!(
                                     "Cannot assign to constant array '{}'",
@@ -1209,7 +1187,6 @@ impl AstVisitor for SemanticAnalyzer {
                                 is_assignable = true;
                             }
                         }
-                    }
                 }
             }
 
@@ -1227,15 +1204,15 @@ impl AstVisitor for SemanticAnalyzer {
             // mismatch (the actual element type is enforced by the surrounding
             // `var x: T[] = new T[n]` annotation, which the ArrayType path
             // already type-checks).
-            let rhs_is_new_array = node.get_right().map_or(false, |r| {
+            let rhs_is_new_array = node.get_right().is_some_and(|r| {
                 r.as_any()
                     .downcast_ref::<Identifier>()
-                    .map_or(false, |id| id.get_name() == "__new_array")
+                    .is_some_and(|id| id.get_name() == "__new_array")
                     || r.as_any()
                         .downcast_ref::<FunctionCall>()
                         .and_then(|call| call.get_callee())
                         .and_then(|callee| callee.as_any().downcast_ref::<Identifier>())
-                        .map_or(false, |id| id.get_name() == "__new_array")
+                        .is_some_and(|id| id.get_name() == "__new_array")
             });
             if rhs_is_new_array {
                 self.type_stack.push(left_type);
@@ -1247,7 +1224,7 @@ impl AstVisitor for SemanticAnalyzer {
             // may or may not be nullable — at this point we cannot know. Treat
             // `null` as compatible with a generic slot to allow optional
             // post-pop cleanup without forcing every `T` to be nullable.
-            let rhs_is_null = node.get_right().map_or(false, |r| {
+            let rhs_is_null = node.get_right().is_some_and(|r| {
                 r.as_any().downcast_ref::<NullLiteral>().is_some()
             });
             if rhs_is_null && right_type == DataType::None_ {
@@ -1293,8 +1270,8 @@ impl AstVisitor for SemanticAnalyzer {
             }
 
             // User struct types: desugar operator to trait method call
-            if let DataType::Struct(ref struct_name) = left_type {
-                if let Some(method_name) = Self::operator_to_method(op) {
+            if let DataType::Struct(ref struct_name) = left_type
+                && let Some(method_name) = Self::operator_to_method(op) {
                     let full_method = format!("{}::{}", struct_name, method_name);
                     if let Some(sym) = self.env.lookup_symbol(&full_method) {
                         // Process arguments (right operand has already been type-checked)
@@ -1308,7 +1285,6 @@ impl AstVisitor for SemanticAnalyzer {
                     self.type_stack.push(DataType::Unknown);
                     return;
                 }
-            }
 
             self.error(&format!("Operator '{}' requires numeric operands", op));
             self.type_stack.push(DataType::Unknown);
@@ -1324,10 +1300,10 @@ impl AstVisitor for SemanticAnalyzer {
                 if let Some(id) = left.as_any().downcast_ref::<Identifier>() {
                     var_name = id.get_name().to_string();
                     // Check if it's a bare struct field first
-                    let is_field = self.current_impl_struct.as_ref().map_or(false, |s| {
+                    let is_field = self.current_impl_struct.as_ref().is_some_and(|s| {
                         self.struct_fields
                             .get(s)
-                            .map_or(false, |f| f.contains_key(&var_name))
+                            .is_some_and(|f| f.contains_key(&var_name))
                     });
                     if is_field {
                         is_assignable = true;
@@ -1416,8 +1392,8 @@ impl AstVisitor for SemanticAnalyzer {
             }
 
             // User struct types: desugar comparison to trait method call
-            if let DataType::Struct(ref struct_name) = left_type {
-                if let Some(method_name) = Self::operator_to_method(op) {
+            if let DataType::Struct(ref struct_name) = left_type
+                && let Some(method_name) = Self::operator_to_method(op) {
                     let full_method = format!("{}::{}", struct_name, method_name);
                     if let Some(sym) = self.env.lookup_symbol(&full_method) {
                         self.type_stack.push(sym.data_type.clone());
@@ -1430,7 +1406,6 @@ impl AstVisitor for SemanticAnalyzer {
                     self.type_stack.push(DataType::Unknown);
                     return;
                 }
-            }
 
             self.error(&format!(
                 "Cannot compare {} and {}",
@@ -1479,8 +1454,8 @@ impl AstVisitor for SemanticAnalyzer {
         // represented as a typed reference.
         if op == "&" {
             if let Some(operand) = node.get_operand() {
-                if let Some(id) = operand.as_any().downcast_ref::<Identifier>() {
-                    if self
+                if let Some(id) = operand.as_any().downcast_ref::<Identifier>()
+                    && self
                         .env
                         .lookup_symbol(id.get_name())
                         .is_some_and(|symbol| symbol.symbol_type != SymbolType::Variable)
@@ -1498,7 +1473,6 @@ impl AstVisitor for SemanticAnalyzer {
                         self.type_stack.push(signature);
                         return;
                     }
-                }
                 operand.accept(self);
             }
             let operand_type = self.type_stack.pop().unwrap_or(DataType::Unknown);
@@ -1538,8 +1512,8 @@ impl AstVisitor for SemanticAnalyzer {
 
     fn visit_function_call(&mut self, node: &FunctionCall) {
         // Lambda immediate invocation: lambda(params): ret { body }(args)
-        if let Some(callee) = node.get_callee() {
-            if let Some(lambda) = callee.as_any().downcast_ref::<Lambda>() {
+        if let Some(callee) = node.get_callee()
+            && let Some(lambda) = callee.as_any().downcast_ref::<Lambda>() {
                 // Analyze the lambda (pushes its return type onto type_stack)
                 lambda.accept(self);
                 let return_type = self.type_stack.pop().unwrap_or(DataType::Unknown);
@@ -1555,7 +1529,6 @@ impl AstVisitor for SemanticAnalyzer {
                 self.type_stack.push(return_type);
                 return;
             }
-        }
 
         let mut func_name = String::new();
         let mut module_name = self.current_module.clone();
@@ -1569,8 +1542,8 @@ impl AstVisitor for SemanticAnalyzer {
                 // path = ["std", "io"], member = "println" → module = "std::io", func = "println"
                 module_name = path_access.get_path().join("::");
                 func_name = path_access.get_member().to_string();
-            } else if let Some(member) = callee.as_any().downcast_ref::<MemberAccess>() {
-                if let Some(obj) = member.get_object() {
+            } else if let Some(member) = callee.as_any().downcast_ref::<MemberAccess>()
+                && let Some(obj) = member.get_object() {
                     if let Some(obj_id) = obj.as_any().downcast_ref::<Identifier>() {
                         let obj_name = obj_id.get_name().to_string();
                         let member_name = member.get_member().to_string();
@@ -1578,7 +1551,7 @@ impl AstVisitor for SemanticAnalyzer {
                         let is_module = self
                             .env
                             .lookup_symbol(&obj_name)
-                            .map_or(false, |s| s.symbol_type == SymbolType::Module);
+                            .is_some_and(|s| s.symbol_type == SymbolType::Module);
                         if self.struct_fields.contains_key(&obj_name) {
                             // A type name may use `Type.method()` as a
                             // convenience for the canonical `Type::method()`.
@@ -1642,7 +1615,6 @@ impl AstVisitor for SemanticAnalyzer {
                         func_name = member_name;
                     }
                 }
-            }
         }
 
         if func_name == "__new_array" {
@@ -1705,8 +1677,8 @@ impl AstVisitor for SemanticAnalyzer {
             .rsplit("::")
             .next()
             .unwrap_or(&module_name_bare);
-        if let Some((variant_names, payload_types)) = self.enum_info.get(enum_name).cloned() {
-            if let Some(variant_index) = variant_names
+        if let Some((variant_names, payload_types)) = self.enum_info.get(enum_name).cloned()
+            && let Some(variant_index) = variant_names
                 .iter()
                 .position(|variant| variant == &func_name_bare)
             {
@@ -1754,7 +1726,6 @@ impl AstVisitor for SemanticAnalyzer {
                     }));
                 return;
             }
-        }
 
         if func_name == "new"
             && (self.struct_fields.contains_key(&module_name_bare)
@@ -1848,7 +1819,7 @@ impl AstVisitor for SemanticAnalyzer {
             let is_var = self
                 .env
                 .lookup_symbol(&resolved_module_bare)
-                .map_or(false, |s| s.symbol_type != SymbolType::Module);
+                .is_some_and(|s| s.symbol_type != SymbolType::Module);
             if is_var {
                 // For struct types, look up method in current module
                 // For arrays, the method is handled by the executor
@@ -1913,14 +1884,13 @@ impl AstVisitor for SemanticAnalyzer {
                         .join("::");
                     format!("{}::{}", suffix, func_name)
                 })
-                .into_iter()
                 .map(|c| self.env.lookup_symbol(&c).map(|s| s.data_type.clone()))
                 .find(|o| o.is_some())
                 .flatten()
         });
 
-        if sym_data_type.is_none() {
-            if let Some(receiver_type) = &receiver_type {
+        if sym_data_type.is_none()
+            && let Some(receiver_type) = &receiver_type {
                 match receiver_type {
                     DataType::Array(_) if func_name == "len" => {
                         if let Some(args) = node.get_arguments() {
@@ -1963,12 +1933,11 @@ impl AstVisitor for SemanticAnalyzer {
                     _ => {}
                 }
             }
-        }
 
         // If not found but it's a method call on a variable (e.g. arr.len, arr.add),
         // allow it with sensible return types
-        if sym_data_type.is_none() && module_name != self.current_module {
-            if let Some(var_sym) = self.env.lookup_symbol(&module_name) {
+        if sym_data_type.is_none() && module_name != self.current_module
+            && let Some(var_sym) = self.env.lookup_symbol(&module_name) {
                 if var_sym.is_array {
                     // Array methods: len() -> Int, add() -> None_
                     if func_name == "len" {
@@ -2020,7 +1989,6 @@ impl AstVisitor for SemanticAnalyzer {
                     }
                 }
             }
-        }
 
         // Struct method dispatch: if the callee is obj.method() and obj is
         // a variable of type DataType::Struct(S), look up S::method in the
@@ -2328,7 +2296,7 @@ impl AstVisitor for SemanticAnalyzer {
                     let arm_returns =
                         body.as_any()
                             .downcast_ref::<Block>()
-                            .map_or(false, |block| {
+                            .is_some_and(|block| {
                                 block.get_statements().iter().any(|stmt| {
                                     stmt.as_any().downcast_ref::<ReturnStatement>().is_some()
                                 })
@@ -2387,13 +2355,12 @@ impl AstVisitor for SemanticAnalyzer {
             // DataType::Struct("Result"). The result type of expr? is T
             // (the inner value type). Since all values are i64 at the
             // Cranelift level, we can safely return Int as the type.
-            if let DataType::Struct(ref sname) = inner_type {
-                if sname == "Result" {
+            if let DataType::Struct(ref sname) = inner_type
+                && sname == "Result" {
                     // Result<T, E> ? → T (represented as Int at runtime)
                     self.type_stack.push(DataType::Int);
                     return;
                 }
-            }
 
             self.error(&format!(
                 "The '?' operator requires Result<T, E>, got {}",
@@ -2472,13 +2439,10 @@ impl AstVisitor for SemanticAnalyzer {
                             .env
                             .lookup_symbol(&full_name)
                             .or_else(|| self.env.lookup_symbol(id_name))
-                        {
-                            if let DataType::Struct(ref s) = sym.data_type {
-                                if s == &type_name {
+                            && let DataType::Struct(ref s) = sym.data_type
+                                && s == &type_name {
                                     is_spread = true;
                                 }
-                            }
-                        }
                     }
 
                     if is_spread {
@@ -2554,15 +2518,15 @@ impl AstVisitor for SemanticAnalyzer {
             return;
         }
 
-        if let Some(obj) = node.get_object() {
-            if let Some(id) = obj.as_any().downcast_ref::<Identifier>() {
+        if let Some(obj) = node.get_object()
+            && let Some(id) = obj.as_any().downcast_ref::<Identifier>() {
                 let obj_name = id.get_name();
                 let member = node.get_member();
 
                 // Handle 'self.field' inside an impl block
                 if obj_name == "self" {
-                    if let Some(ref struct_name) = self.current_impl_struct {
-                        if let Some(fields) = self.struct_fields.get(struct_name) {
+                    if let Some(ref struct_name) = self.current_impl_struct
+                        && let Some(fields) = self.struct_fields.get(struct_name) {
                             if let Some(field_type) = fields.get(member) {
                                 self.type_stack.push(field_type.clone());
                                 return;
@@ -2574,7 +2538,6 @@ impl AstVisitor for SemanticAnalyzer {
                             self.type_stack.push(DataType::Unknown);
                             return;
                         }
-                    }
                     self.error("'self' used outside of impl block");
                     self.type_stack.push(DataType::Unknown);
                     return;
@@ -2596,8 +2559,8 @@ impl AstVisitor for SemanticAnalyzer {
                 }
 
                 // Check struct field access on a variable
-                if let DataType::Struct(ref struct_name) = obj_type {
-                    if let Some(fields) = self.struct_fields.get(struct_name) {
+                if let DataType::Struct(ref struct_name) = obj_type
+                    && let Some(fields) = self.struct_fields.get(struct_name) {
                         if let Some(field_type) = fields.get(member) {
                             // _-prefixed fields are private to the struct's impl blocks
                             if member.starts_with('_') {
@@ -2622,13 +2585,11 @@ impl AstVisitor for SemanticAnalyzer {
                         self.type_stack.push(DataType::Unknown);
                         return;
                     }
-                }
 
                 self.error(&format!("Module '{}' has no member '{}'", obj_name, member));
                 self.type_stack.push(DataType::Unknown);
                 return;
             }
-        }
 
         self.error("Member access left side must be an identifier");
         self.type_stack.push(DataType::Unknown);
@@ -2716,14 +2677,14 @@ impl AstVisitor for SemanticAnalyzer {
             return;
         }
 
-        if let Some(arr) = node.get_array() {
-            if let Some(id) = arr.as_any().downcast_ref::<Identifier>() {
+        if let Some(arr) = node.get_array()
+            && let Some(id) = arr.as_any().downcast_ref::<Identifier>() {
                 let id_name = id.get_name();
                 // Check if it's a struct field (e.g., _data in impl block) — type already on stack
-                let is_struct_field = self.current_impl_struct.as_ref().map_or(false, |s| {
+                let is_struct_field = self.current_impl_struct.as_ref().is_some_and(|s| {
                     self.struct_fields
                         .get(s)
-                        .map_or(false, |f| f.contains_key(id_name))
+                        .is_some_and(|f| f.contains_key(id_name))
                 });
                 if is_struct_field {
                     // Indexing a struct array field yields its element type,
@@ -2758,7 +2719,6 @@ impl AstVisitor for SemanticAnalyzer {
                 self.type_stack.push(DataType::Unknown);
                 return;
             }
-        }
 
         let element_type = match array_type {
             DataType::Array(element) => *element,

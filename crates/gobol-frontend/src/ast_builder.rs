@@ -1540,10 +1540,7 @@ impl AstBuilder {
             return None;
         };
 
-        let body = match body {
-            Some(b) => b,
-            None => return None,
-        };
+        let body = body?;
 
         let lambda = Lambda::new(params, return_type, body).with_generic_params(generic_params);
         Some(Box::new(lambda))
@@ -1832,11 +1829,11 @@ impl AstBuilder {
     /// the parser where the rest of the syntactic sugar (e.g. `a..b` →
     /// `Range::new(a, b)`) already lives.
     fn desugar_index_assign(&mut self, expr: Box<dyn Expression>) -> Box<dyn Expression> {
-        if let Some(bin) = expr.as_any().downcast_ref::<BinaryExpression>() {
-            if bin.get_operator() == "=" {
-                if let Some(left) = bin.get_left() {
-                    if let Some(arr_idx) = left.as_any().downcast_ref::<ArrayIndex>() {
-                        if let (Some(arr), Some(idx), Some(val)) =
+        if let Some(bin) = expr.as_any().downcast_ref::<BinaryExpression>()
+            && bin.get_operator() == "="
+                && let Some(left) = bin.get_left()
+                    && let Some(arr_idx) = left.as_any().downcast_ref::<ArrayIndex>()
+                        && let (Some(arr), Some(idx), Some(val)) =
                             (arr_idx.get_array(), arr_idx.get_index(), bin.get_right())
                         {
                             // Rebuild owned clones of the three expressions.
@@ -1860,7 +1857,7 @@ impl AstBuilder {
                                         ));
                                     }
                                     return Box::new(ArrayType::new_basic(
-                                        &elem.get_name().to_string(),
+                                        elem.get_name(),
                                         Box::new(NumberLiteral::new(0.0)),
                                     ));
                                 }
@@ -1875,7 +1872,7 @@ impl AstBuilder {
                                         .iter()
                                         .map(|t| clone_type(*t))
                                         .collect();
-                                    let ret = ft.get_return_type().map(|t| clone_type(t));
+                                    let ret = ft.get_return_type().map(clone_type);
                                     return Box::new(FunctionType::new(params, ret));
                                 }
                                 if let Some(gt) = any.downcast_ref::<GenericType>() {
@@ -2011,10 +2008,6 @@ impl AstBuilder {
                                 Some(vec![val_boxed]),
                             ));
                         }
-                    }
-                }
-            }
-        }
         expr
     }
 
@@ -2384,7 +2377,7 @@ impl AstBuilder {
             }
 
             // parse structure: TypeName { ... }
-            if self.match_value("{") && name.chars().next().map_or(false, |c| c.is_uppercase()) {
+            if self.match_value("{") && name.chars().next().is_some_and(|c| c.is_uppercase()) {
                 return self.parse_struct_literal(Box::new(Identifier::new(name)));
             }
 
@@ -2780,10 +2773,7 @@ impl AstBuilder {
             }
 
             // ---- 使用提取出的 parse_match_pattern ----
-            let pattern = match self.parse_match_pattern() {
-                Some(p) => p,
-                None => return None,
-            };
+            let pattern = self.parse_match_pattern()?;
 
             // Expect '=>' (tokenized as '=' then '>')
             self.consume_value("=", "Expected '=>' after match pattern");

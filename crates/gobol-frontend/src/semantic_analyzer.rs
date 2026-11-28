@@ -413,11 +413,10 @@ impl SemanticAnalyzer {
         self.ensure_visible(&cur);
         let set = self.visible_modules.get_mut(&cur).unwrap();
         set.insert(imported.to_string());
-        if let Some(short) = imported.rsplit("::").next() {
-            if !short.is_empty() {
+        if let Some(short) = imported.rsplit("::").next()
+            && !short.is_empty() {
                 set.insert(short.to_string());
             }
-        }
     }
 
     /// Whether `module` may be used as a *bare* qualifier (`module::fn`) from
@@ -439,11 +438,10 @@ impl SemanticAnalyzer {
                 return true;
             }
         }
-        if let Some(short) = segs.last() {
-            if set.contains(*short) {
+        if let Some(short) = segs.last()
+            && set.contains(*short) {
                 return true;
             }
-        }
         false
     }
 
@@ -691,15 +689,14 @@ impl SemanticAnalyzer {
             .split(['\'', '"'])
             .nth(1)
             .filter(|value| !value.is_empty());
-        if let Some(needle) = needle {
-            if let Some(token) = self
+        if let Some(needle) = needle
+            && let Some(token) = self
                 .diagnostic_tokens
                 .iter()
                 .find(|token| token.value == needle)
             {
                 return (token.line, token.col);
             }
-        }
         (1, 0)
     }
 
@@ -1074,14 +1071,13 @@ impl SemanticAnalyzer {
         //    SDK bundle; the filesystem /usr/include no longer exists even
         //    with the Command Line Tools installed. xcrun gives the active
         //    SDK path.
-        if cfg!(target_os = "macos") && path.starts_with("/usr/include/") {
-            if let Some(sdk) = Self::macos_sdk_path() {
+        if cfg!(target_os = "macos") && path.starts_with("/usr/include/")
+            && let Some(sdk) = Self::macos_sdk_path() {
                 let relocated = sdk.join(path.trim_start_matches('/'));
                 if let Ok(content) = fs::read_to_string(&relocated) {
                     return Ok((relocated, content));
                 }
             }
-        }
 
         // 3. Relative to the current module directory
         if let Some(ref dir) = self.current_module_dir {
@@ -1176,10 +1172,9 @@ impl SemanticAnalyzer {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("#include") {
                 let rest = rest.trim_start();
-                if rest.starts_with('"') {
+                if let Some(inner) = rest.strip_prefix('"') {
                     // Local include: extract the path between the quotes and
                     // recurse relative to this header's directory.
-                    let inner = &rest[1..];
                     if let Some(end) = inner.find('"') {
                         let inc_path = &inner[..end];
                         let resolved_inc = match &base_dir {
@@ -1422,11 +1417,10 @@ impl SemanticAnalyzer {
                 if Attribute::has_attr(trait_def.get_attributes(), "no_export") {
                     no_export_names.insert(trait_def.get_name().to_string());
                 }
-            } else if let Some(enum_def) = stmt.as_any().downcast_ref::<EnumDefinition>() {
-                if Attribute::has_attr(enum_def.get_attributes(), "no_export") {
+            } else if let Some(enum_def) = stmt.as_any().downcast_ref::<EnumDefinition>()
+                && Attribute::has_attr(enum_def.get_attributes(), "no_export") {
                     no_export_names.insert(enum_def.get_name().to_string());
                 }
-            }
         }
 
         // Track top-level names that were declared, for default-export phase.
@@ -1606,11 +1600,10 @@ impl SemanticAnalyzer {
                 self.current_impl_struct = prev_impl;
                 self.current_generic_params = prev_impl_generic;
             } else if let Some(extern_block) = stmt.as_any().downcast_ref::<ExternBlock>() {
-                if let Some(lib) = extern_block.get_library() {
-                    if lib != "C" && !self.extern_libs.iter().any(|l| l == lib) {
+                if let Some(lib) = extern_block.get_library()
+                    && lib != "C" && !self.extern_libs.iter().any(|l| l == lib) {
                         self.extern_libs.push(lib.to_string());
                     }
-                }
                 for func in extern_block.get_functions() {
                     let func_name = func.get_name().to_string();
                     let return_type = self.get_data_type_from_ast(func.get_return_type());
@@ -1721,7 +1714,7 @@ impl SemanticAnalyzer {
             let short = module_name
                 .rsplit("::")
                 .next()
-                .unwrap_or(&module_name)
+                .unwrap_or(module_name)
                 .to_string();
             if !short.is_empty() && short != module_name {
                 self.env.declare_module(&short);
@@ -1745,6 +1738,12 @@ impl SemanticAnalyzer {
         self.current_module_dir = prev_dir;
 
         self.loaded_programs.push(prog);
+    }
+}
+
+impl Default for SemanticAnalyzer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -567,7 +567,7 @@ impl IRBuilder {
 
         // Only treat as generic param if lowercase AND not a built-in type
         let is_builtin = matches!(name, "int" | "float" | "bool" | "str" | "none");
-        if !is_builtin && name.chars().next().map_or(false, |c| c.is_lowercase()) {
+        if !is_builtin && name.chars().next().is_some_and(|c| c.is_lowercase()) {
             params.push(name.to_string());
         }
 
@@ -1204,11 +1204,10 @@ impl IRBuilder {
                     last_expr_val = self.eval_ir_expr(expr, bindings);
                 }
                 IRStmt::Declaration { name, init, .. } => {
-                    if let Some(init_expr) = init {
-                        if let Some(val) = self.eval_ir_expr(init_expr, bindings) {
+                    if let Some(init_expr) = init
+                        && let Some(val) = self.eval_ir_expr(init_expr, bindings) {
                             bindings.insert(name.clone(), val);
                         }
-                    }
                 }
                 IRStmt::If {
                     cond,
@@ -1443,13 +1442,11 @@ impl IRBuilder {
                 ..
             } => {
                 // Struct constructor: Type::new(...)
-                if method == "new" {
-                    if let IRExpr::Variable(name) = object.as_ref() {
-                        if self.structs.contains_key(name) {
+                if method == "new"
+                    && let IRExpr::Variable(name) = object.as_ref()
+                        && self.structs.contains_key(name) {
                             return DataType::Struct(name.clone());
                         }
-                    }
-                }
                 let obj_ty = self.infer_expr_type(object);
                 if method == "add"
                     && (matches!(obj_ty, DataType::Str)
@@ -1512,11 +1509,10 @@ impl IRBuilder {
                     .collect(),
             ),
             IRExpr::MemberAccess { object, member } => {
-                if let DataType::Tuple(elements) = self.infer_expr_type(object) {
-                    if let Ok(index) = member.parse::<usize>() {
+                if let DataType::Tuple(elements) = self.infer_expr_type(object)
+                    && let Ok(index) = member.parse::<usize>() {
                         return elements.get(index).cloned().unwrap_or(DataType::Unknown);
                     }
-                }
                 DataType::Int
             }
             IRExpr::FuncRef(name) => self.ir_function_type(name).unwrap_or(DataType::Unknown),
@@ -1609,11 +1605,10 @@ impl IRBuilder {
         // Filter free vars to those that exist in the enclosing scope.
         let mut captured: Vec<(String, DataType)> = Vec::new();
         for n in &free_names {
-            if let Some(ty) = self.var_types.get(n) {
-                if !captured.iter().any(|(cn, _)| cn == n) {
+            if let Some(ty) = self.var_types.get(n)
+                && !captured.iter().any(|(cn, _)| cn == n) {
                     captured.push((n.clone(), ty.clone()));
                 }
-            }
         }
 
         // Build the full parameter list: captured vars first, then lambda params.
@@ -1700,6 +1695,12 @@ impl IRBuilder {
         self.generic_stack = saved_generic_stack;
 
         (name, captured)
+    }
+}
+
+impl Default for IRBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1847,7 +1848,7 @@ impl AstVisitor for IRBuilder {
 
             self.methods
                 .entry(name.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(ir_func.clone());
             methods.push(ir_func);
 
@@ -1924,7 +1925,7 @@ impl AstVisitor for IRBuilder {
                         methods.push(ir_func.clone());
                         self.methods
                             .entry(full_struct_name.clone())
-                            .or_insert_with(Vec::new)
+                            .or_default()
                             .push(ir_func);
                     }
 
@@ -1991,8 +1992,8 @@ impl AstVisitor for IRBuilder {
 
         // For methods without explicit self parameter
         // prepend self as the first parameter
-        if is_method && !params.iter().any(|p| p.name == "self") {
-            if let Some(ref sname) = self.current_struct {
+        if is_method && !params.iter().any(|p| p.name == "self")
+            && let Some(ref sname) = self.current_struct {
                 params.insert(
                     0,
                     IRParam {
@@ -2001,7 +2002,6 @@ impl AstVisitor for IRBuilder {
                     },
                 );
             }
-        }
 
         // 解析返回类型
         let return_type = if is_main {
@@ -2292,10 +2292,10 @@ impl AstVisitor for IRBuilder {
         let then_block = if let Some(then_branch) = node.get_then_branch() {
             let saved = std::mem::take(&mut self.current_block);
             then_branch.accept(self);
-            let block = IRBlock {
+            
+            IRBlock {
                 statements: std::mem::replace(&mut self.current_block, saved),
-            };
-            block
+            }
         } else {
             IRBlock { statements: vec![] }
         };
@@ -2399,15 +2399,14 @@ impl AstVisitor for IRBuilder {
             } else {
                 sname.as_str()
             };
-            if let Some(ir_struct) = self.structs.get(lookup_name) {
-                if ir_struct.fields.iter().any(|f| f.name == name) {
+            if let Some(ir_struct) = self.structs.get(lookup_name)
+                && ir_struct.fields.iter().any(|f| f.name == name) {
                     self.push_expr(IRExpr::MemberAccess {
                         object: Box::new(IRExpr::Variable("self".to_string())),
                         member: name,
                     });
                     return;
                 }
-            }
         }
 
         self.push_expr(IRExpr::Variable(name));
@@ -2560,8 +2559,8 @@ impl AstVisitor for IRBuilder {
         let operand = node.get_operand().unwrap();
 
         // `&name` is a function reference unless name resolves to a variable.
-        if op == "&" {
-            if let Some(id) = operand.as_any().downcast_ref::<Identifier>() {
+        if op == "&"
+            && let Some(id) = operand.as_any().downcast_ref::<Identifier>() {
                 let name = id.get_name();
                 if !self.var_types.contains_key(name)
                     && !self.globals.iter().any(|(global, _, _)| global == name)
@@ -2570,7 +2569,6 @@ impl AstVisitor for IRBuilder {
                     return;
                 }
             }
-        }
 
         operand.accept(self);
         let operand_expr = self.pop_expr();
@@ -3162,8 +3160,8 @@ impl AstVisitor for IRBuilder {
                 .push(IRStmt::DebugLocation(node.source_line()));
         }
         let vars = node.get_loop_variables().clone();
-        if !vars.is_empty() {
-            if let Some(iterable) = node.get_iterable() {
+        if !vars.is_empty()
+            && let Some(iterable) = node.get_iterable() {
                 iterable.accept(self);
                 let iter_expr = self.pop_expr();
                 let mut body = if let Some(b) = node.get_body() {
@@ -3185,7 +3183,6 @@ impl AstVisitor for IRBuilder {
                     body,
                 });
             }
-        }
     }
     fn visit_import_statement(&mut self, _node: &ImportStatement) {}
     fn visit_from_import_statement(&mut self, _node: &FromImportStatement) {}
@@ -3276,7 +3273,6 @@ fn collect_free_vars_from_stmt(
     // MatchExpression is both Statement and Expression.
     if let Some(m) = any.downcast_ref::<MatchExpression>() {
         collect_free_vars_from_expr(m.as_expression(), bound, free);
-        return;
     }
 }
 
@@ -3410,7 +3406,6 @@ fn collect_free_vars_from_expr(
     // lambda would be compiled separately and capture from this lambda's
     // scope). Skip its internals to avoid false captures.
     if any.downcast_ref::<Lambda>().is_some() {
-        return;
     }
     // Literals (Number, String, Boolean, Null), PathAccess: no variable refs.
 }
@@ -3981,8 +3976,7 @@ impl Monomorphizer {
                 .specialized_structs
                 .iter()
                 .any(|definition| definition.name == receiver_name)
-        {
-            if let Some(template) = self.struct_templates.get(&base_name) {
+            && let Some(template) = self.struct_templates.get(&base_name) {
                 let mut definition = template.clone();
                 definition.name = receiver_name.clone();
                 definition.generic_params.clear();
@@ -3991,7 +3985,6 @@ impl Monomorphizer {
                 }
                 self.specialized_structs.push(definition);
             }
-        }
 
         let mut type_bindings = struct_bindings;
         type_bindings.extend(
@@ -4043,8 +4036,8 @@ impl Monomorphizer {
         let (owner, method_name) = function
             .rsplit_once("::")
             .unwrap_or(("", function.as_str()));
-        if let Some((object, method_args)) = args.split_first() {
-            if let DataType::Struct(receiver_name) =
+        if let Some((object, method_args)) = args.split_first()
+            && let DataType::Struct(receiver_name) =
                 self.infer_concrete_type(object, returns_by_name)
             {
                 let receiver_base = receiver_name
@@ -4071,7 +4064,6 @@ impl Monomorphizer {
                     return;
                 }
             }
-        }
         if owner.is_empty() {
             return;
         }
@@ -4335,11 +4327,10 @@ impl Monomorphizer {
                 .cloned()
                 .unwrap_or(DataType::Unknown),
             IRExpr::MethodCall { object, method, .. } => {
-                if method == "new" {
-                    if let IRExpr::Variable(name) = object.as_ref() {
+                if method == "new"
+                    && let IRExpr::Variable(name) = object.as_ref() {
                         return DataType::Struct(name.clone());
                     }
-                }
                 if let DataType::Struct(struct_name) =
                     self.infer_concrete_type(object, returns_by_name)
                 {
@@ -4358,11 +4349,9 @@ impl Monomorphizer {
             }
             IRExpr::MemberAccess { object, member } => {
                 if let DataType::Tuple(elements) = self.infer_concrete_type(object, returns_by_name)
-                {
-                    if let Ok(index) = member.parse::<usize>() {
+                    && let Ok(index) = member.parse::<usize>() {
                         return elements.get(index).cloned().unwrap_or(DataType::Unknown);
                     }
-                }
                 DataType::Unknown
             }
             IRExpr::Cast { target, .. } => target.clone(),
@@ -4609,6 +4598,12 @@ impl Monomorphizer {
             }
             _ => {}
         }
+    }
+}
+
+impl Default for Monomorphizer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

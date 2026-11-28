@@ -232,7 +232,7 @@ struct GrapeCli {
     command: Option<Commands>,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 enum Commands {
     /// Initialize a new Gobol project
     Init,
@@ -280,7 +280,7 @@ enum Commands {
 /// BEFORE merging with the `[build]` section of grape.toml. Tokens after a
 /// `--` separator are captured in `program_args` and handed to the target
 /// program on run.
-#[derive(Clone, clap::Args)]
+#[derive(Clone, Debug, clap::Args)]
 struct BuildArgs {
     /// Enable verbose output
     #[arg(short = 'v', long)]
@@ -658,14 +658,19 @@ fn cmd_run(args: &BuildArgs) -> Result<()> {
 }
 
 fn cmd_debug(args: &BuildArgs) -> Result<()> {
-    // The debug profile always instruments for the interactive debugger, and
-    // defaults to a debug build unless `--release` was given explicitly.
+    build_project(&apply_debug_profile(args), false)
+}
+
+/// Apply the debug profile: always a debug build with debugger
+/// instrumentation. The profile wins over an explicit `--release` — the old
+/// hand-rolled parser inserted `--debug --debugger` right before `--`, i.e.
+/// after every user flag — while `--` program args are left untouched.
+fn apply_debug_profile(args: &BuildArgs) -> BuildArgs {
     let mut debug_args = args.clone();
+    debug_args.debug = true;
+    debug_args.release = false;
     debug_args.debugger = true;
-    if !debug_args.release {
-        debug_args.debug = true;
-    }
-    build_project(&debug_args, false)
+    debug_args
 }
 
 // ============ cmd_build — independent build command ============
@@ -1676,66 +1681,66 @@ mod tests {
 
     // ---- build 参数测试 ----
 
-    #[test]
-    fn test_build_args_detection() {
-        let args = vec![
-            "grape".to_string(),
-            "build".to_string(),
-            "--release".to_string(),
-            "-o".to_string(),
-            "mybin".to_string(),
-        ];
-        let is_release = args.iter().any(|a| a == "--release");
-        let out_name = args
-            .iter()
-            .position(|a| a == "-o")
-            .and_then(|i| args.get(i + 1).cloned());
-        assert!(is_release);
-        assert_eq!(out_name, Some("mybin".to_string()));
+    /// Parse a grape command line through the real clap parser and return
+    /// the `BuildArgs` of the `build`/`run`/`debug` subcommand.
+    fn parse_build_args(argv: Vec<&str>) -> BuildArgs {
+        match GrapeCli::parse_from(argv).command.expect("subcommand") {
+            Commands::Build(args) | Commands::Run(args) | Commands::Debug(args) => args,
+            other => panic!("expected a build-like subcommand, got {other:?}"),
+        }
     }
 
     #[test]
-    fn test_parse_build_cli_opt_level() {
-        let args = vec!["grape".to_string(), "build".to_string(), "-O2".to_string()];
-        let cli = parse_build_cli(&args);
-        assert_eq!(cli.opt_level, Some(2));
+    fn test_build_args_detection() {
+        let args = parse_build_args(vec!["grape", "build", "--release", "-o", "mybin"]);
+        assert!(args.release);
+        assert_eq!(args.out, Some("mybin".to_string()));
+    }
 
-        let args = vec!["grape".to_string(), "build".to_string(), "-O0".to_string()];
-        let cli = parse_build_cli(&args);
-        assert_eq!(cli.opt_level, Some(0));
+    #[test]
+    fn test_parse_build_args_opt_level() {
+        let args = parse_build_args(vec!["grape", "build", "-O2"]);
+        assert_eq!(args.opt_level, Some(2));
+
+        let args = parse_build_args(vec!["grape", "build", "-O0"]);
+        assert_eq!(args.opt_level, Some(0));
 
         // No -O flag → None.
-        let args = vec!["grape".to_string(), "build".to_string()];
-        let cli = parse_build_cli(&args);
-        assert_eq!(cli.opt_level, None);
+        let args = parse_build_args(vec!["grape", "build"]);
+        assert_eq!(args.opt_level, None);
+
+        // `--opt-level` long form mirrors gobol-cli.
+        let args = parse_build_args(vec!["grape", "build", "--opt-level", "1"]);
+        assert_eq!(args.opt_level, Some(1));
     }
 
     #[test]
     fn test_run_args_detection() {
-        let args = vec![
-            "grape".to_string(),
-            "run".to_string(),
-            "--verbose".to_string(),
-        ];
-        let compile_only = args.iter().any(|a| a == "-c" || a == "--compile-only");
-        assert!(!compile_only);
-        let is_verbose = args.iter().any(|a| a == "--verbose");
-        assert!(is_verbose);
+        match GrapeCli::parse_from(vec!["grape", "run", "--verbose"]).command {
+            Some(Commands::Run(args)) => assert!(args.verbose),
+            other => panic!("expected the run subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_release_debug_flags_last_wins() {
+        // The later of --release/--debug wins, like the old hand-rolled
+        // parser (clap's overrides_with resolves this at parse time).
+        let args = parse_build_args(vec!["grape", "build", "--release", "--debug"]);
+        assert!(!args.release, "--debug given last should win");
+
+        let args = parse_build_args(vec!["grape", "build", "--debug", "--release"]);
+        assert!(args.release, "--release given last should win");
     }
 
     #[test]
     fn test_debug_command_forces_debug_profile_before_program_args() {
-        let args = vec![
-            "--release".to_string(),
-            "--".to_string(),
-            "--debug".to_string(),
-        ];
-        let debug_args = with_debug_profile(&args);
-        let cli = parse_build_cli(&debug_args);
+        let args = parse_build_args(vec!["grape", "debug", "--release", "--", "--debug"]);
+        let debug_args = apply_debug_profile(&args);
 
-        assert!(!cli.release);
-        assert_eq!(cli.program_args, vec!["--debug"]);
-        assert!(cli.debugger);
+        assert!(!debug_args.release);
+        assert!(debug_args.debugger);
+        assert_eq!(debug_args.program_args, vec!["--debug"]);
     }
 
     #[test]

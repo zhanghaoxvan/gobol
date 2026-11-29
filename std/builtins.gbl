@@ -100,4 +100,10 @@ extern "C" {
     func gobol_gc_collect();
     func gobol_gc_collect_now();
     func gobol_gc_alloc_count(): int;
+
+    // ---- Custom attribute metadata (std/runtime/attr.h) ----
+    // The compiler registers every function attribute in the prologue;
+    // `gobol_attr_query(owner, name)` reads the value back at runtime.
+    func gobol_attr_register(owner: str, name: str, value: str);
+    func gobol_attr_query(owner: str, name: str): str;
 }

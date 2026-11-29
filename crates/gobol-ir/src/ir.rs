@@ -27,7 +27,9 @@ pub struct IRFunction {
     pub is_main: bool,
     pub is_method: bool,
     pub struct_name: Option<String>,
-    pub attributes: Vec<String>,
+    /// Full attribute parameters survive the pipeline (custom attributes
+    /// are queryable at runtime via gobol_attr_query).
+    pub attributes: Vec<Attribute>,
     /// extern "C" variadic functions (declared with `...`) set this to true.
     pub is_variadic: bool,
 }
@@ -43,8 +45,8 @@ pub struct IRStruct {
     pub name: String,
     pub generic_params: Vec<String>,
     pub fields: Vec<IRField>,
-    /// Simple string attributes (e.g. "no_gc", "internal").
-    pub attributes: Vec<String>,
+    /// Full attribute parameters (e.g. "no_gc", "internal", custom ones).
+    pub attributes: Vec<Attribute>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +60,7 @@ pub struct IRImpl {
     pub struct_name: String,
     pub generic_params: Vec<String>,
     pub methods: Vec<IRFunction>,
-    pub attributes: Vec<String>,
+    pub attributes: Vec<Attribute>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,7 +354,7 @@ impl IRBuilder {
                         is_main: false,
                         is_method: false,
                         struct_name: None,
-                        attributes: vec!["extern".to_string()],
+                        attributes: vec![Attribute::new("extern")],
                         is_variadic: func.is_variadic(),
                     });
                 }
@@ -1205,9 +1207,10 @@ impl IRBuilder {
                 }
                 IRStmt::Declaration { name, init, .. } => {
                     if let Some(init_expr) = init
-                        && let Some(val) = self.eval_ir_expr(init_expr, bindings) {
-                            bindings.insert(name.clone(), val);
-                        }
+                        && let Some(val) = self.eval_ir_expr(init_expr, bindings)
+                    {
+                        bindings.insert(name.clone(), val);
+                    }
                 }
                 IRStmt::If {
                     cond,
@@ -1372,12 +1375,8 @@ impl IRBuilder {
         }
     }
 
-    fn has_attr(attrs: &[String], name: &str) -> bool {
-        attrs.iter().any(|a| a == name)
-    }
-
-    fn collect_attr_names(attrs: &[Attribute]) -> Vec<String> {
-        attrs.iter().map(|a| a.name.clone()).collect()
+    fn has_attr(attrs: &[Attribute], name: &str) -> bool {
+        Attribute::has_attr(attrs, name)
     }
 
     fn ir_function_type(&self, name: &str) -> Option<DataType> {
@@ -1444,9 +1443,10 @@ impl IRBuilder {
                 // Struct constructor: Type::new(...)
                 if method == "new"
                     && let IRExpr::Variable(name) = object.as_ref()
-                        && self.structs.contains_key(name) {
-                            return DataType::Struct(name.clone());
-                        }
+                    && self.structs.contains_key(name)
+                {
+                    return DataType::Struct(name.clone());
+                }
                 let obj_ty = self.infer_expr_type(object);
                 if method == "add"
                     && (matches!(obj_ty, DataType::Str)
@@ -1510,9 +1510,10 @@ impl IRBuilder {
             ),
             IRExpr::MemberAccess { object, member } => {
                 if let DataType::Tuple(elements) = self.infer_expr_type(object)
-                    && let Ok(index) = member.parse::<usize>() {
-                        return elements.get(index).cloned().unwrap_or(DataType::Unknown);
-                    }
+                    && let Ok(index) = member.parse::<usize>()
+                {
+                    return elements.get(index).cloned().unwrap_or(DataType::Unknown);
+                }
                 DataType::Int
             }
             IRExpr::FuncRef(name) => self.ir_function_type(name).unwrap_or(DataType::Unknown),
@@ -1606,9 +1607,10 @@ impl IRBuilder {
         let mut captured: Vec<(String, DataType)> = Vec::new();
         for n in &free_names {
             if let Some(ty) = self.var_types.get(n)
-                && !captured.iter().any(|(cn, _)| cn == n) {
-                    captured.push((n.clone(), ty.clone()));
-                }
+                && !captured.iter().any(|(cn, _)| cn == n)
+            {
+                captured.push((n.clone(), ty.clone()));
+            }
         }
 
         // Build the full parameter list: captured vars first, then lambda params.
@@ -1728,7 +1730,7 @@ impl AstVisitor for IRBuilder {
 
         self.pop_generic_scope();
 
-        let struct_attrs = Self::collect_attr_names(node.get_attributes());
+        let struct_attrs = node.get_attributes().clone();
 
         let ir_struct = IRStruct {
             name: name.clone(),
@@ -1781,8 +1783,8 @@ impl AstVisitor for IRBuilder {
 
         self.enum_generic_params
             .insert(name.clone(), generic_params.clone());
-        let mut enum_attrs = Self::collect_attr_names(node.get_attributes());
-        enum_attrs.push("__enum".to_string());
+        let mut enum_attrs = node.get_attributes().clone();
+        enum_attrs.push(Attribute::new("__enum"));
         let ir_struct = IRStruct {
             name: name.clone(),
             generic_params: generic_params.clone(),
@@ -1992,16 +1994,18 @@ impl AstVisitor for IRBuilder {
 
         // For methods without explicit self parameter
         // prepend self as the first parameter
-        if is_method && !params.iter().any(|p| p.name == "self")
-            && let Some(ref sname) = self.current_struct {
-                params.insert(
-                    0,
-                    IRParam {
-                        name: "self".to_string(),
-                        ty: DataType::Struct(sname.clone()),
-                    },
-                );
-            }
+        if is_method
+            && !params.iter().any(|p| p.name == "self")
+            && let Some(ref sname) = self.current_struct
+        {
+            params.insert(
+                0,
+                IRParam {
+                    name: "self".to_string(),
+                    ty: DataType::Struct(sname.clone()),
+                },
+            );
+        }
 
         // 解析返回类型
         let return_type = if is_main {
@@ -2033,7 +2037,7 @@ impl AstVisitor for IRBuilder {
             is_main,
             is_method,
             struct_name: self.current_struct.clone(),
-            attributes: Self::collect_attr_names(node.get_attributes()),
+            attributes: node.get_attributes().clone(),
             is_variadic: false,
         });
 
@@ -2292,7 +2296,7 @@ impl AstVisitor for IRBuilder {
         let then_block = if let Some(then_branch) = node.get_then_branch() {
             let saved = std::mem::take(&mut self.current_block);
             then_branch.accept(self);
-            
+
             IRBlock {
                 statements: std::mem::replace(&mut self.current_block, saved),
             }
@@ -2400,13 +2404,14 @@ impl AstVisitor for IRBuilder {
                 sname.as_str()
             };
             if let Some(ir_struct) = self.structs.get(lookup_name)
-                && ir_struct.fields.iter().any(|f| f.name == name) {
-                    self.push_expr(IRExpr::MemberAccess {
-                        object: Box::new(IRExpr::Variable("self".to_string())),
-                        member: name,
-                    });
-                    return;
-                }
+                && ir_struct.fields.iter().any(|f| f.name == name)
+            {
+                self.push_expr(IRExpr::MemberAccess {
+                    object: Box::new(IRExpr::Variable("self".to_string())),
+                    member: name,
+                });
+                return;
+            }
         }
 
         self.push_expr(IRExpr::Variable(name));
@@ -2560,15 +2565,16 @@ impl AstVisitor for IRBuilder {
 
         // `&name` is a function reference unless name resolves to a variable.
         if op == "&"
-            && let Some(id) = operand.as_any().downcast_ref::<Identifier>() {
-                let name = id.get_name();
-                if !self.var_types.contains_key(name)
-                    && !self.globals.iter().any(|(global, _, _)| global == name)
-                {
-                    self.push_expr(IRExpr::FuncRef(name.to_string()));
-                    return;
-                }
+            && let Some(id) = operand.as_any().downcast_ref::<Identifier>()
+        {
+            let name = id.get_name();
+            if !self.var_types.contains_key(name)
+                && !self.globals.iter().any(|(global, _, _)| global == name)
+            {
+                self.push_expr(IRExpr::FuncRef(name.to_string()));
+                return;
             }
+        }
 
         operand.accept(self);
         let operand_expr = self.pop_expr();
@@ -3161,28 +3167,29 @@ impl AstVisitor for IRBuilder {
         }
         let vars = node.get_loop_variables().clone();
         if !vars.is_empty()
-            && let Some(iterable) = node.get_iterable() {
-                iterable.accept(self);
-                let iter_expr = self.pop_expr();
-                let mut body = if let Some(b) = node.get_body() {
-                    let saved = std::mem::take(&mut self.current_block);
-                    b.accept(self);
-                    IRBlock {
-                        statements: std::mem::replace(&mut self.current_block, saved),
-                    }
-                } else {
-                    IRBlock { statements: vec![] }
-                };
-                if node.source_line() > 0 {
-                    body.statements
-                        .insert(0, IRStmt::DebugLocation(node.source_line()));
+            && let Some(iterable) = node.get_iterable()
+        {
+            iterable.accept(self);
+            let iter_expr = self.pop_expr();
+            let mut body = if let Some(b) = node.get_body() {
+                let saved = std::mem::take(&mut self.current_block);
+                b.accept(self);
+                IRBlock {
+                    statements: std::mem::replace(&mut self.current_block, saved),
                 }
-                self.current_block.push(IRStmt::For {
-                    vars,
-                    iterable: iter_expr,
-                    body,
-                });
+            } else {
+                IRBlock { statements: vec![] }
+            };
+            if node.source_line() > 0 {
+                body.statements
+                    .insert(0, IRStmt::DebugLocation(node.source_line()));
             }
+            self.current_block.push(IRStmt::For {
+                vars,
+                iterable: iter_expr,
+                body,
+            });
+        }
     }
     fn visit_import_statement(&mut self, _node: &ImportStatement) {}
     fn visit_from_import_statement(&mut self, _node: &FromImportStatement) {}
@@ -3405,9 +3412,239 @@ fn collect_free_vars_from_expr(
     // Lambda inside a lambda: nested captures are not tracked here (the inner
     // lambda would be compiled separately and capture from this lambda's
     // scope). Skip its internals to avoid false captures.
-    if any.downcast_ref::<Lambda>().is_some() {
-    }
+    if any.downcast_ref::<Lambda>().is_some() {}
     // Literals (Number, String, Boolean, Null), PathAccess: no variable refs.
+}
+
+// ==================== Attribute decorators ====================
+
+/// The attribute marking a function as an attribute handler: applying
+/// `#[handler_name(args)]` to a function wraps every call of it in
+/// `handler_name(args, &original, ...call_args)`.
+const ATTR_HANDLER_MARKER: &str = "attr";
+
+/// Snapshot of a `#[attr]`-declared handler: the parameter types it expects
+/// and its return type.
+struct HandlerInfo {
+    params: Vec<DataType>,
+    return_type: DataType,
+}
+
+/// One applied decorator attribute: its handler name and the argument
+/// values written inside `#[...]` (in source order).
+struct AppliedAttr {
+    name: String,
+    arg_values: Vec<String>,
+}
+
+/// The attribute-argument values of an applied attribute, in source order:
+/// positional values first (the primary value among them), then named
+/// argument values. The keys of named arguments are documentation only.
+fn attr_arg_values(attr: &Attribute) -> Vec<String> {
+    let mut args = attr.values.clone();
+    args.extend(attr.named.iter().map(|(_, value)| value.clone()));
+    args
+}
+
+/// One attribute argument as an IR expression, typed by the handler
+/// parameter that will receive it.
+fn attr_arg_expr(
+    value: &str,
+    param_ty: &DataType,
+    owner: &str,
+    attr: &str,
+) -> Result<IRExpr, String> {
+    match param_ty {
+        DataType::Str => Ok(IRExpr::Literal(LitValue::Str(value.to_string()))),
+        DataType::Int => value
+            .parse::<i64>()
+            .map(LitValue::Int)
+            .map(IRExpr::Literal)
+            .map_err(|_| {
+                format!(
+                    "attribute `{}` on `{}`: `{}` is not a valid integer argument",
+                    attr, owner, value
+                )
+            }),
+        DataType::Bool => match value {
+            "true" => Ok(IRExpr::Literal(LitValue::Bool(true))),
+            "false" => Ok(IRExpr::Literal(LitValue::Bool(false))),
+            other => Err(format!(
+                "attribute `{}` on `{}`: `{}` is not a valid bool argument",
+                attr, owner, other
+            )),
+        },
+        other => Err(format!(
+            "attribute `{}` on `{}`: handler arguments of type {} are not supported (use str, int, or bool)",
+            attr, owner, other
+        )),
+    }
+}
+
+/// Apply runtime decorators declared with `#[attr]`.
+///
+/// For every function carrying `#[handler(args)]` where `handler` is a
+/// function marked `#[attr]`, the original function is renamed to
+/// `__attr_orig_<name>` and a wrapper with the original name is synthesized:
+/// every call to the decorated function flows through the handler, which
+/// receives the attribute arguments, a pointer to the original function, and
+/// the call arguments (Python decorator semantics, flattened).
+///
+/// Multiple decorators on one function compose in source order — the last
+/// applied attribute becomes the outermost wrapper and keeps the public
+/// name, so all existing call sites resolve to it. Recursion inside the
+/// original body resolves to the public (decorated) name, matching Python.
+pub fn apply_attribute_decorators(ir: &mut GobolIR) -> Result<(), String> {
+    // Handlers declared in this program: `#[attr] func name(...)`.
+    let mut handlers: HashMap<String, HandlerInfo> = HashMap::new();
+    for func in &ir.functions {
+        if Attribute::has_attr(&func.attributes, ATTR_HANDLER_MARKER) {
+            handlers.insert(
+                func.name.clone(),
+                HandlerInfo {
+                    params: func.params.iter().map(|p| p.ty.clone()).collect(),
+                    return_type: func.return_type.clone(),
+                },
+            );
+        }
+    }
+
+    // Functions to decorate: (index, applied attrs in source order).
+    let mut jobs: Vec<(usize, Vec<AppliedAttr>)> = Vec::new();
+    for (idx, func) in ir.functions.iter().enumerate() {
+        let decorated: Vec<AppliedAttr> = func
+            .attributes
+            .iter()
+            .filter(|attr| attr.name != ATTR_HANDLER_MARKER && handlers.contains_key(&attr.name))
+            .map(|attr| AppliedAttr {
+                name: attr.name.clone(),
+                arg_values: attr_arg_values(attr),
+            })
+            .collect();
+        if !decorated.is_empty() {
+            jobs.push((idx, decorated));
+        }
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    for (idx, attrs) in jobs {
+        let func = &ir.functions[idx];
+        if func.is_main {
+            return Err("the entry point (main) cannot be decorated".to_string());
+        }
+        if func.body.is_none() {
+            return Err(format!(
+                "extern function `{}` cannot be decorated",
+                func.name
+            ));
+        }
+        if func.is_variadic {
+            return Err(format!(
+                "variadic function `{}` cannot be decorated",
+                func.name
+            ));
+        }
+
+        // Synthesize one wrapper per applied handler, processing in reverse
+        // source order so the first handler ends up outermost.
+        let orig_name = format!("__attr_orig_{}", func.name);
+        let mut current_target = orig_name.clone();
+        let mut synthesized: Vec<IRFunction> = Vec::new();
+        for (position, attr) in attrs.iter().enumerate().rev() {
+            let handler = &handlers[&attr.name];
+            let outermost = position == 0;
+            let wrapper_name = if outermost {
+                func.name.clone()
+            } else {
+                format!("__attr_wrap_{}_{}", attr.name, func.name)
+            };
+
+            // Locate the handler parameter that receives the wrapped
+            // function: the first one whose type matches the decorated
+            // function's signature exactly. Parameters before it carry the
+            // attribute arguments; parameters after it receive the forwarded
+            // call arguments.
+            let expected_fn = DataType::Function {
+                parameters: func.params.iter().map(|p| p.ty.clone()).collect(),
+                return_type: Box::new(func.return_type.clone()),
+            };
+            let wrap_index = handler
+                .params
+                .iter()
+                .position(|p| *p == expected_fn)
+                .ok_or_else(|| {
+                    format!(
+                        "attribute handler `{}` has no parameter of type {} to receive `{}`",
+                        attr.name, expected_fn, func.name
+                    )
+                })?;
+            if wrap_index != attr.arg_values.len() {
+                return Err(format!(
+                    "attribute handler `{}` takes {} attribute argument(s) before the wrapped function but `#{}` on `{}` supplies {}",
+                    attr.name,
+                    wrap_index,
+                    attr.name,
+                    func.name,
+                    attr.arg_values.len()
+                ));
+            }
+            let forwarded = &handler.params[wrap_index + 1..];
+            let forwarded_types: Vec<DataType> = forwarded.to_vec();
+            let orig_types: Vec<DataType> = func.params.iter().map(|p| p.ty.clone()).collect();
+            if forwarded_types != orig_types {
+                return Err(format!(
+                    "attribute handler `{}` must forward the call arguments of `{}` after the wrapped-function parameter",
+                    attr.name, func.name
+                ));
+            }
+            if handler.return_type != func.return_type {
+                return Err(format!(
+                    "attribute handler `{}` returns {} but `{}` returns {}",
+                    attr.name, handler.return_type, func.name, func.return_type
+                ));
+            }
+
+            // Attribute arguments typed by the handler's leading parameters.
+            let mut call_args: Vec<IRExpr> = Vec::new();
+            for (i, value) in attr.arg_values.iter().enumerate() {
+                let param_ty = &handler.params[i];
+                call_args.push(attr_arg_expr(value, param_ty, &func.name, &attr.name)?);
+            }
+
+            // The wrapped function reference, then the forwarded call args.
+            call_args.push(IRExpr::FuncRef(current_target.clone()));
+            for param in &func.params {
+                call_args.push(IRExpr::Variable(param.name.clone()));
+            }
+
+            synthesized.push(IRFunction {
+                name: wrapper_name.clone(),
+                generic_params: Vec::new(),
+                params: func.params.clone(),
+                return_type: func.return_type.clone(),
+                body: Some(IRBlock {
+                    statements: vec![IRStmt::Return(Some(IRExpr::Call {
+                        func: attr.name.clone(),
+                        args: call_args,
+                        generic_args: Vec::new(),
+                    }))],
+                }),
+                is_main: false,
+                is_method: false,
+                struct_name: None,
+                attributes: Vec::new(),
+                is_variadic: false,
+            });
+
+            current_target = wrapper_name;
+        }
+
+        ir.functions[idx].name = orig_name;
+        ir.functions.extend(synthesized);
+    }
+    Ok(())
 }
 
 // ==================== 单态化器（Monomorphizer） ====================
@@ -3976,15 +4213,16 @@ impl Monomorphizer {
                 .specialized_structs
                 .iter()
                 .any(|definition| definition.name == receiver_name)
-            && let Some(template) = self.struct_templates.get(&base_name) {
-                let mut definition = template.clone();
-                definition.name = receiver_name.clone();
-                definition.generic_params.clear();
-                for field in &mut definition.fields {
-                    field.ty = self.substitute_type(&field.ty, &struct_bindings);
-                }
-                self.specialized_structs.push(definition);
+            && let Some(template) = self.struct_templates.get(&base_name)
+        {
+            let mut definition = template.clone();
+            definition.name = receiver_name.clone();
+            definition.generic_params.clear();
+            for field in &mut definition.fields {
+                field.ty = self.substitute_type(&field.ty, &struct_bindings);
             }
+            self.specialized_structs.push(definition);
+        }
 
         let mut type_bindings = struct_bindings;
         type_bindings.extend(
@@ -4039,31 +4277,31 @@ impl Monomorphizer {
         if let Some((object, method_args)) = args.split_first()
             && let DataType::Struct(receiver_name) =
                 self.infer_concrete_type(object, returns_by_name)
-            {
-                let receiver_base = receiver_name
-                    .split('<')
-                    .next()
-                    .unwrap_or(&receiver_name)
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&receiver_name);
-                let owner_base = owner.rsplit("::").next().unwrap_or(owner);
-                if owner.is_empty() || receiver_base == owner_base {
-                    let mut specialized_method = method_name.to_string();
-                    self.maybe_rewrite_method_call(
-                        object,
-                        &mut specialized_method,
-                        method_args,
-                        generic_args,
-                        generic_by_name,
-                        returns_by_name,
-                    );
-                    if specialized_method != method_name {
-                        *function = format!("{}::{}", receiver_name, specialized_method);
-                    }
-                    return;
+        {
+            let receiver_base = receiver_name
+                .split('<')
+                .next()
+                .unwrap_or(&receiver_name)
+                .rsplit("::")
+                .next()
+                .unwrap_or(&receiver_name);
+            let owner_base = owner.rsplit("::").next().unwrap_or(owner);
+            if owner.is_empty() || receiver_base == owner_base {
+                let mut specialized_method = method_name.to_string();
+                self.maybe_rewrite_method_call(
+                    object,
+                    &mut specialized_method,
+                    method_args,
+                    generic_args,
+                    generic_by_name,
+                    returns_by_name,
+                );
+                if specialized_method != method_name {
+                    *function = format!("{}::{}", receiver_name, specialized_method);
                 }
+                return;
             }
+        }
         if owner.is_empty() {
             return;
         }
@@ -4328,9 +4566,10 @@ impl Monomorphizer {
                 .unwrap_or(DataType::Unknown),
             IRExpr::MethodCall { object, method, .. } => {
                 if method == "new"
-                    && let IRExpr::Variable(name) = object.as_ref() {
-                        return DataType::Struct(name.clone());
-                    }
+                    && let IRExpr::Variable(name) = object.as_ref()
+                {
+                    return DataType::Struct(name.clone());
+                }
                 if let DataType::Struct(struct_name) =
                     self.infer_concrete_type(object, returns_by_name)
                 {
@@ -4349,9 +4588,10 @@ impl Monomorphizer {
             }
             IRExpr::MemberAccess { object, member } => {
                 if let DataType::Tuple(elements) = self.infer_concrete_type(object, returns_by_name)
-                    && let Ok(index) = member.parse::<usize>() {
-                        return elements.get(index).cloned().unwrap_or(DataType::Unknown);
-                    }
+                    && let Ok(index) = member.parse::<usize>()
+                {
+                    return elements.get(index).cloned().unwrap_or(DataType::Unknown);
+                }
                 DataType::Unknown
             }
             IRExpr::Cast { target, .. } => target.clone(),
@@ -4677,5 +4917,269 @@ fn sanitize_type_name(dt: &DataType) -> String {
         "None".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod decorator_tests {
+    use super::*;
+
+    fn make_func(name: &str, params: &[DataType], ret: DataType) -> IRFunction {
+        IRFunction {
+            name: name.to_string(),
+            generic_params: Vec::new(),
+            params: params
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| IRParam {
+                    name: format!("p{i}"),
+                    ty: ty.clone(),
+                })
+                .collect(),
+            return_type: ret,
+            body: Some(IRBlock {
+                statements: Vec::new(),
+            }),
+            is_main: false,
+            is_method: false,
+            struct_name: None,
+            attributes: Vec::new(),
+            is_variadic: false,
+        }
+    }
+
+    fn int_fn() -> DataType {
+        DataType::Function {
+            parameters: vec![DataType::Int],
+            return_type: Box::new(DataType::Int),
+        }
+    }
+
+    fn void_fn() -> DataType {
+        DataType::Function {
+            parameters: Vec::new(),
+            return_type: Box::new(DataType::Int),
+        }
+    }
+
+    /// A `#[attr]`-marked handler function.
+    fn handler_func(name: &str, params: &[DataType], ret: DataType) -> IRFunction {
+        let mut func = make_func(name, params, ret);
+        func.attributes = vec![Attribute::new("attr")];
+        func
+    }
+
+    fn find<'a>(ir: &'a GobolIR, name: &str) -> &'a IRFunction {
+        ir.functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("function `{}` not found", name))
+    }
+
+    // IRExpr has no PartialEq; these helpers assert one argument shape.
+    fn assert_str_arg(expr: &IRExpr, expected: &str) {
+        match expr {
+            IRExpr::Literal(LitValue::Str(s)) => assert_eq!(s, expected),
+            other => panic!("expected string literal `{expected}`, got {:?}", other),
+        }
+    }
+
+    fn assert_int_arg(expr: &IRExpr, expected: i64) {
+        match expr {
+            IRExpr::Literal(LitValue::Int(n)) => assert_eq!(*n, expected),
+            other => panic!("expected int literal `{expected}`, got {:?}", other),
+        }
+    }
+
+    fn assert_func_ref(expr: &IRExpr, expected: &str) {
+        match expr {
+            IRExpr::FuncRef(name) => assert_eq!(name, expected),
+            other => panic!("expected func ref `{expected}`, got {:?}", other),
+        }
+    }
+
+    fn assert_var(expr: &IRExpr, expected: &str) {
+        match expr {
+            IRExpr::Variable(name) => assert_eq!(name, expected),
+            other => panic!("expected variable `{expected}`, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decorator_renames_original_and_synthesizes_wrapper() {
+        let mut ir = GobolIR {
+            functions: vec![
+                handler_func(
+                    "traced",
+                    &[DataType::Str, int_fn(), DataType::Int],
+                    DataType::Int,
+                ),
+                make_func("compute", &[DataType::Int], DataType::Int),
+            ],
+            structs: Vec::new(),
+            impls: Vec::new(),
+            main_function: None,
+            globals: Vec::new(),
+        };
+        ir.functions[1].attributes = vec![Attribute::new("traced").with_value("double")];
+
+        apply_attribute_decorators(&mut ir).expect("decoration should succeed");
+
+        // [traced(handler), __attr_orig_compute(orig), compute(wrapper)]
+        assert_eq!(ir.functions.len(), 3);
+        assert!(find(&ir, "__attr_orig_compute").body.is_some());
+        let wrapper = find(&ir, "compute");
+        assert_eq!(wrapper.params.len(), 1);
+        // Body: return traced("double", &__attr_orig_compute, p0)
+        let stmts = &wrapper.body.as_ref().expect("wrapper body").statements;
+        assert_eq!(stmts.len(), 1);
+        match &stmts[0] {
+            IRStmt::Return(Some(IRExpr::Call { func, args, .. })) => {
+                assert_eq!(func, "traced");
+                assert_eq!(args.len(), 3);
+                assert_str_arg(&args[0], "double");
+                assert_func_ref(&args[1], "__attr_orig_compute");
+                assert_var(&args[2], "p0");
+            }
+            other => panic!("expected a wrapped call, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decorators_compose_in_source_order() {
+        // #[a] #[b] func f  ==  f = a(b(f)): `a` is the outermost wrapper.
+        let mut ir = GobolIR {
+            functions: vec![
+                handler_func("a", &[int_fn(), DataType::Int], DataType::Int),
+                handler_func("b", &[int_fn(), DataType::Int], DataType::Int),
+                make_func("f", &[DataType::Int], DataType::Int),
+            ],
+            structs: Vec::new(),
+            impls: Vec::new(),
+            main_function: None,
+            globals: Vec::new(),
+        };
+        ir.functions[2].attributes = vec![Attribute::new("a"), Attribute::new("b")];
+
+        apply_attribute_decorators(&mut ir).expect("decoration should succeed");
+
+        let outer = find(&ir, "f");
+        let inner = find(&ir, "__attr_wrap_b_f");
+        // Argument-less decorators: args = [&target, ...forwarded call args].
+        let (outer_callee, outer_target) = match &outer.body.as_ref().expect("body").statements[0] {
+            IRStmt::Return(Some(IRExpr::Call { func, args, .. })) => {
+                (func.clone(), args[0].clone())
+            }
+            other => panic!("expected a call, got {:?}", other),
+        };
+        assert_eq!(outer_callee, "a");
+        assert_func_ref(&outer_target, "__attr_wrap_b_f");
+        let (inner_callee, inner_target) = match &inner.body.as_ref().expect("body").statements[0] {
+            IRStmt::Return(Some(IRExpr::Call { func, args, .. })) => {
+                (func.clone(), args[0].clone())
+            }
+            other => panic!("expected a call, got {:?}", other),
+        };
+        assert_eq!(inner_callee, "b");
+        assert_func_ref(&inner_target, "__attr_orig_f");
+        match &inner.body.as_ref().expect("body").statements[0] {
+            IRStmt::Return(Some(IRExpr::Call { args, .. })) => assert_var(&args[1], "p0"),
+            other => panic!("expected a call, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decorator_signature_mismatch_is_an_error() {
+        // The handler wraps func(): int, but the target is func(int): int.
+        let mut ir = GobolIR {
+            functions: vec![
+                handler_func("traced", &[DataType::Str, void_fn()], DataType::Int),
+                make_func("compute", &[DataType::Int], DataType::Int),
+            ],
+            structs: Vec::new(),
+            impls: Vec::new(),
+            main_function: None,
+            globals: Vec::new(),
+        };
+        ir.functions[1].attributes = vec![Attribute::new("traced").with_value("x")];
+
+        let err = apply_attribute_decorators(&mut ir).expect_err("signature mismatch must fail");
+        assert!(
+            err.contains("has no parameter of type"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn int_attribute_arguments_are_typed_by_the_handler() {
+        // traced(tag: str, times: int, f: func(): int): int
+        let traced = IRFunction {
+            name: "traced".to_string(),
+            generic_params: Vec::new(),
+            params: vec![
+                IRParam {
+                    name: "tag".to_string(),
+                    ty: DataType::Str,
+                },
+                IRParam {
+                    name: "times".to_string(),
+                    ty: DataType::Int,
+                },
+                IRParam {
+                    name: "f".to_string(),
+                    ty: void_fn(),
+                },
+            ],
+            return_type: DataType::Int,
+            body: Some(IRBlock {
+                statements: Vec::new(),
+            }),
+            is_main: false,
+            is_method: false,
+            struct_name: None,
+            attributes: vec![Attribute::new("attr")],
+            is_variadic: false,
+        };
+        let mut ir = GobolIR {
+            functions: vec![traced, make_func("work", &[], DataType::Int)],
+            structs: Vec::new(),
+            impls: Vec::new(),
+            main_function: None,
+            globals: Vec::new(),
+        };
+        ir.functions[1].attributes = vec![
+            Attribute::new("traced")
+                .with_value("work")
+                .with_named("times", "3"),
+        ];
+
+        apply_attribute_decorators(&mut ir).expect("decoration should succeed");
+
+        let wrapper = find(&ir, "work");
+        let call = match &wrapper.body.as_ref().expect("body").statements[0] {
+            IRStmt::Return(Some(IRExpr::Call { args, .. })) => args.clone(),
+            other => panic!("expected a call, got {:?}", other),
+        };
+        assert_eq!(call.len(), 3);
+        assert_str_arg(&call[0], "work");
+        assert_int_arg(&call[1], 3);
+        assert_func_ref(&call[2], "__attr_orig_work");
+    }
+
+    #[test]
+    fn main_cannot_be_decorated() {
+        let mut main_fn = make_func("main", &[], DataType::Int);
+        main_fn.is_main = true;
+        let mut ir = GobolIR {
+            functions: vec![handler_func("a", &[void_fn()], DataType::Int), main_fn],
+            structs: Vec::new(),
+            impls: Vec::new(),
+            main_function: None,
+            globals: Vec::new(),
+        };
+        ir.functions[1].attributes = vec![Attribute::new("a")];
+
+        let err = apply_attribute_decorators(&mut ir).expect_err("main must reject decoration");
+        assert!(err.contains("entry point"), "unexpected error: {err}");
     }
 }

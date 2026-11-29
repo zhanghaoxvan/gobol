@@ -1831,183 +1831,163 @@ impl AstBuilder {
     fn desugar_index_assign(&mut self, expr: Box<dyn Expression>) -> Box<dyn Expression> {
         if let Some(bin) = expr.as_any().downcast_ref::<BinaryExpression>()
             && bin.get_operator() == "="
-                && let Some(left) = bin.get_left()
-                    && let Some(arr_idx) = left.as_any().downcast_ref::<ArrayIndex>()
-                        && let (Some(arr), Some(idx), Some(val)) =
-                            (arr_idx.get_array(), arr_idx.get_index(), bin.get_right())
-                        {
-                            // Rebuild owned clones of the three expressions.
-                            // They are trait objects; clone them by walking back
-                            // through the parser is impossible, so instead we
-                            // rebuild a simple chain using the raw AST nodes we
-                            // can inspect. For that we need a "deep-ish clone"
-                            // helper that re-boxes common shapes.
-                            fn clone_type(t: &dyn Type) -> Box<dyn Type> {
-                                use crate::ast::*;
-                                let any = t.as_type_any();
-                                if let Some(bt) = any.downcast_ref::<BasicType>() {
-                                    return Box::new(BasicType::new(bt.get_name()));
-                                }
-                                if let Some(at) = any.downcast_ref::<ArrayType>() {
-                                    let elem = clone_type(at.get_element_type());
-                                    if let Some(size_expr) = at.get_size() {
-                                        return Box::new(ArrayType::new_nested(
-                                            elem,
-                                            clone_expr(size_expr),
-                                        ));
-                                    }
-                                    return Box::new(ArrayType::new_basic(
-                                        elem.get_name(),
-                                        Box::new(NumberLiteral::new(0.0)),
-                                    ));
-                                }
-                                if let Some(nt) = any.downcast_ref::<NullableType>() {
-                                    return Box::new(NullableType::new(clone_type(
-                                        nt.get_inner_type(),
-                                    )));
-                                }
-                                if let Some(ft) = any.downcast_ref::<FunctionType>() {
-                                    let params: Vec<Box<dyn Type>> = ft
-                                        .get_param_types()
-                                        .iter()
-                                        .map(|t| clone_type(*t))
-                                        .collect();
-                                    let ret = ft.get_return_type().map(clone_type);
-                                    return Box::new(FunctionType::new(params, ret));
-                                }
-                                if let Some(gt) = any.downcast_ref::<GenericType>() {
-                                    let args: Vec<Box<dyn Type>> = gt
-                                        .get_type_args()
-                                        .iter()
-                                        .map(|a| clone_type(a.as_ref()))
-                                        .collect();
-                                    return Box::new(GenericType::new(gt.get_base_name(), args));
-                                }
-                                Box::new(BasicType::new(t.get_name()))
+            && let Some(left) = bin.get_left()
+            && let Some(arr_idx) = left.as_any().downcast_ref::<ArrayIndex>()
+            && let (Some(arr), Some(idx), Some(val)) =
+                (arr_idx.get_array(), arr_idx.get_index(), bin.get_right())
+        {
+            // Rebuild owned clones of the three expressions.
+            // They are trait objects; clone them by walking back
+            // through the parser is impossible, so instead we
+            // rebuild a simple chain using the raw AST nodes we
+            // can inspect. For that we need a "deep-ish clone"
+            // helper that re-boxes common shapes.
+            fn clone_type(t: &dyn Type) -> Box<dyn Type> {
+                use crate::ast::*;
+                let any = t.as_type_any();
+                if let Some(bt) = any.downcast_ref::<BasicType>() {
+                    return Box::new(BasicType::new(bt.get_name()));
+                }
+                if let Some(at) = any.downcast_ref::<ArrayType>() {
+                    let elem = clone_type(at.get_element_type());
+                    if let Some(size_expr) = at.get_size() {
+                        return Box::new(ArrayType::new_nested(elem, clone_expr(size_expr)));
+                    }
+                    return Box::new(ArrayType::new_basic(
+                        elem.get_name(),
+                        Box::new(NumberLiteral::new(0.0)),
+                    ));
+                }
+                if let Some(nt) = any.downcast_ref::<NullableType>() {
+                    return Box::new(NullableType::new(clone_type(nt.get_inner_type())));
+                }
+                if let Some(ft) = any.downcast_ref::<FunctionType>() {
+                    let params: Vec<Box<dyn Type>> = ft
+                        .get_param_types()
+                        .iter()
+                        .map(|t| clone_type(*t))
+                        .collect();
+                    let ret = ft.get_return_type().map(clone_type);
+                    return Box::new(FunctionType::new(params, ret));
+                }
+                if let Some(gt) = any.downcast_ref::<GenericType>() {
+                    let args: Vec<Box<dyn Type>> = gt
+                        .get_type_args()
+                        .iter()
+                        .map(|a| clone_type(a.as_ref()))
+                        .collect();
+                    return Box::new(GenericType::new(gt.get_base_name(), args));
+                }
+                Box::new(BasicType::new(t.get_name()))
+            }
+            fn clone_expr(e: &dyn Expression) -> Box<dyn Expression> {
+                use crate::ast::*;
+                let any = e.as_any();
+                if let Some(id) = any.downcast_ref::<Identifier>() {
+                    return Box::new(Identifier::new(id.get_name()));
+                }
+                if let Some(n) = any.downcast_ref::<NumberLiteral>() {
+                    return Box::new(NumberLiteral::new(n.get_value()));
+                }
+                if let Some(s) = any.downcast_ref::<StringLiteral>() {
+                    return Box::new(StringLiteral::new(s.get_value()));
+                }
+                if let Some(b) = any.downcast_ref::<BooleanLiteral>() {
+                    return Box::new(BooleanLiteral::new(b.get_value()));
+                }
+                if let Some(_nl) = any.downcast_ref::<NullLiteral>() {
+                    return Box::new(NullLiteral::new());
+                }
+                if let Some(fs) = any.downcast_ref::<FormatString>() {
+                    // FormatString::new re-parses the value to
+                    // rebuild variable positions, preserving
+                    // brace-escapes such as {{ -> { and }} -> }.
+                    return Box::new(FormatString::new(fs.get_value()));
+                }
+                if let Some(be) = any.downcast_ref::<BinaryExpression>() {
+                    let l = be.get_left().map(clone_expr);
+                    let r = be.get_right().map(clone_expr);
+                    return Box::new(BinaryExpression::new(l, be.get_operator(), r));
+                }
+                if let Some(ue) = any.downcast_ref::<UnaryExpression>() {
+                    let op = ue.get_operator();
+                    let operand = ue.get_operand().map(clone_expr);
+                    return Box::new(UnaryExpression::new(op, operand));
+                }
+                if let Some(ce) = any.downcast_ref::<CastExpression>() {
+                    let inner = ce.get_expression().map(clone_expr);
+                    let tgt = clone_type(ce.get_target_type());
+                    return Box::new(CastExpression::new(inner, tgt));
+                }
+                if let Some(re) = any.downcast_ref::<RangeExpression>() {
+                    let args: Vec<Box<dyn Expression>> = re
+                        .get_arguments()
+                        .iter()
+                        .map(|a| clone_expr(a.as_ref()))
+                        .collect();
+                    return Box::new(RangeExpression::new(args));
+                }
+                if let Some(al) = any.downcast_ref::<ArrayLiteral>() {
+                    let elems: Vec<Box<dyn Expression>> = al
+                        .get_elements()
+                        .iter()
+                        .map(|a| clone_expr(a.as_ref()))
+                        .collect();
+                    return Box::new(ArrayLiteral::new(elems));
+                }
+                if let Some(sl) = any.downcast_ref::<StructLiteral>() {
+                    let fields: Vec<StructFieldInit> = sl
+                        .get_fields()
+                        .iter()
+                        .map(|f| match f {
+                            StructFieldInit::Named { name, value } => StructFieldInit::Named {
+                                name: name.clone(),
+                                value: clone_expr(value.as_ref()),
+                            },
+                            StructFieldInit::Positional(v) => {
+                                StructFieldInit::Positional(clone_expr(v.as_ref()))
                             }
-                            fn clone_expr(e: &dyn Expression) -> Box<dyn Expression> {
-                                use crate::ast::*;
-                                let any = e.as_any();
-                                if let Some(id) = any.downcast_ref::<Identifier>() {
-                                    return Box::new(Identifier::new(id.get_name()));
-                                }
-                                if let Some(n) = any.downcast_ref::<NumberLiteral>() {
-                                    return Box::new(NumberLiteral::new(n.get_value()));
-                                }
-                                if let Some(s) = any.downcast_ref::<StringLiteral>() {
-                                    return Box::new(StringLiteral::new(s.get_value()));
-                                }
-                                if let Some(b) = any.downcast_ref::<BooleanLiteral>() {
-                                    return Box::new(BooleanLiteral::new(b.get_value()));
-                                }
-                                if let Some(_nl) = any.downcast_ref::<NullLiteral>() {
-                                    return Box::new(NullLiteral::new());
-                                }
-                                if let Some(fs) = any.downcast_ref::<FormatString>() {
-                                    // FormatString::new re-parses the value to
-                                    // rebuild variable positions, preserving
-                                    // brace-escapes such as {{ -> { and }} -> }.
-                                    return Box::new(FormatString::new(fs.get_value()));
-                                }
-                                if let Some(be) = any.downcast_ref::<BinaryExpression>() {
-                                    let l = be.get_left().map(clone_expr);
-                                    let r = be.get_right().map(clone_expr);
-                                    return Box::new(BinaryExpression::new(
-                                        l,
-                                        be.get_operator(),
-                                        r,
-                                    ));
-                                }
-                                if let Some(ue) = any.downcast_ref::<UnaryExpression>() {
-                                    let op = ue.get_operator();
-                                    let operand = ue.get_operand().map(clone_expr);
-                                    return Box::new(UnaryExpression::new(op, operand));
-                                }
-                                if let Some(ce) = any.downcast_ref::<CastExpression>() {
-                                    let inner = ce.get_expression().map(clone_expr);
-                                    let tgt = clone_type(ce.get_target_type());
-                                    return Box::new(CastExpression::new(inner, tgt));
-                                }
-                                if let Some(re) = any.downcast_ref::<RangeExpression>() {
-                                    let args: Vec<Box<dyn Expression>> = re
-                                        .get_arguments()
-                                        .iter()
-                                        .map(|a| clone_expr(a.as_ref()))
-                                        .collect();
-                                    return Box::new(RangeExpression::new(args));
-                                }
-                                if let Some(al) = any.downcast_ref::<ArrayLiteral>() {
-                                    let elems: Vec<Box<dyn Expression>> = al
-                                        .get_elements()
-                                        .iter()
-                                        .map(|a| clone_expr(a.as_ref()))
-                                        .collect();
-                                    return Box::new(ArrayLiteral::new(elems));
-                                }
-                                if let Some(sl) = any.downcast_ref::<StructLiteral>() {
-                                    let fields: Vec<StructFieldInit> = sl
-                                        .get_fields()
-                                        .iter()
-                                        .map(|f| match f {
-                                            StructFieldInit::Named { name, value } => {
-                                                StructFieldInit::Named {
-                                                    name: name.clone(),
-                                                    value: clone_expr(value.as_ref()),
-                                                }
-                                            }
-                                            StructFieldInit::Positional(v) => {
-                                                StructFieldInit::Positional(clone_expr(v.as_ref()))
-                                            }
-                                        })
-                                        .collect();
-                                    return Box::new(StructLiteral::new(
-                                        sl.get_type_name(),
-                                        fields,
-                                    ));
-                                }
-                                if let Some(ma) = any.downcast_ref::<MemberAccess>() {
-                                    let obj = ma.get_object().map(clone_expr);
-                                    return Box::new(MemberAccess::new(obj, ma.get_member()));
-                                }
-                                if let Some(ai) = any.downcast_ref::<ArrayIndex>() {
-                                    let arr = ai.get_array().map(clone_expr);
-                                    let idx = ai.get_index().map(clone_expr);
-                                    return Box::new(ArrayIndex::new(arr, idx));
-                                }
-                                if let Some(fc) = any.downcast_ref::<FunctionCall>() {
-                                    let callee = fc.get_callee().map(clone_expr);
-                                    let args: Option<Vec<Box<dyn Expression>>> =
-                                        fc.get_arguments().map(|v| {
-                                            v.iter().map(|a| clone_expr(a.as_ref())).collect()
-                                        });
-                                    return Box::new(FunctionCall::new(callee, args));
-                                }
-                                if let Some(pa) = any.downcast_ref::<PathAccess>() {
-                                    return Box::new(PathAccess::new(
-                                        pa.get_path().to_vec(),
-                                        pa.get_member().to_string(),
-                                    ));
-                                }
-                                Box::new(Identifier::new("_desugar_fallback"))
-                            }
-                            let arr_boxed = clone_expr(arr);
-                            let idx_boxed = clone_expr(idx);
-                            let val_boxed = clone_expr(val);
-                            // `arr.index_mut(i)`
-                            let index_mut_callee =
-                                Box::new(MemberAccess::new(Some(arr_boxed), "index_mut"));
-                            let index_mut_call = Box::new(FunctionCall::new(
-                                Some(index_mut_callee),
-                                Some(vec![idx_boxed]),
-                            ));
-                            // `.write(v)`
-                            let write_callee =
-                                Box::new(MemberAccess::new(Some(index_mut_call), "write"));
-                            return Box::new(FunctionCall::new(
-                                Some(write_callee),
-                                Some(vec![val_boxed]),
-                            ));
-                        }
+                        })
+                        .collect();
+                    return Box::new(StructLiteral::new(sl.get_type_name(), fields));
+                }
+                if let Some(ma) = any.downcast_ref::<MemberAccess>() {
+                    let obj = ma.get_object().map(clone_expr);
+                    return Box::new(MemberAccess::new(obj, ma.get_member()));
+                }
+                if let Some(ai) = any.downcast_ref::<ArrayIndex>() {
+                    let arr = ai.get_array().map(clone_expr);
+                    let idx = ai.get_index().map(clone_expr);
+                    return Box::new(ArrayIndex::new(arr, idx));
+                }
+                if let Some(fc) = any.downcast_ref::<FunctionCall>() {
+                    let callee = fc.get_callee().map(clone_expr);
+                    let args: Option<Vec<Box<dyn Expression>>> = fc
+                        .get_arguments()
+                        .map(|v| v.iter().map(|a| clone_expr(a.as_ref())).collect());
+                    return Box::new(FunctionCall::new(callee, args));
+                }
+                if let Some(pa) = any.downcast_ref::<PathAccess>() {
+                    return Box::new(PathAccess::new(
+                        pa.get_path().to_vec(),
+                        pa.get_member().to_string(),
+                    ));
+                }
+                Box::new(Identifier::new("_desugar_fallback"))
+            }
+            let arr_boxed = clone_expr(arr);
+            let idx_boxed = clone_expr(idx);
+            let val_boxed = clone_expr(val);
+            // `arr.index_mut(i)`
+            let index_mut_callee = Box::new(MemberAccess::new(Some(arr_boxed), "index_mut"));
+            let index_mut_call = Box::new(FunctionCall::new(
+                Some(index_mut_callee),
+                Some(vec![idx_boxed]),
+            ));
+            // `.write(v)`
+            let write_callee = Box::new(MemberAccess::new(Some(index_mut_call), "write"));
+            return Box::new(FunctionCall::new(Some(write_callee), Some(vec![val_boxed])));
+        }
         expr
     }
 

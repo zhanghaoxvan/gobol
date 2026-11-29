@@ -1,0 +1,23 @@
+// decorator_test.gbl — `#[attr]` runtime decorators.
+//
+// `traced` is declared as an attribute handler with #[attr]; applying
+// `#[traced("double")]` to `compute` makes every call flow through the
+// handler first (compiler-synthesized wrapper, Python decorator semantics).
+
+#[attr]
+func traced(tag: str, f: func(int): int, x: int): int {
+    io::println(@"[enter] {tag} x = {x}");
+    var r = f(x);
+    io::println(@"[exit ] {tag} r = {r}");
+    r
+}
+
+#[traced("double")]
+func compute(n: int): int {
+    n * 2
+}
+
+func main() {
+    var r = compute(21);
+    io::println(@"r = {r}");
+}

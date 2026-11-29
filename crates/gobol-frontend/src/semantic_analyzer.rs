@@ -414,9 +414,10 @@ impl SemanticAnalyzer {
         let set = self.visible_modules.get_mut(&cur).unwrap();
         set.insert(imported.to_string());
         if let Some(short) = imported.rsplit("::").next()
-            && !short.is_empty() {
-                set.insert(short.to_string());
-            }
+            && !short.is_empty()
+        {
+            set.insert(short.to_string());
+        }
     }
 
     /// Whether `module` may be used as a *bare* qualifier (`module::fn`) from
@@ -439,9 +440,10 @@ impl SemanticAnalyzer {
             }
         }
         if let Some(short) = segs.last()
-            && set.contains(*short) {
-                return true;
-            }
+            && set.contains(*short)
+        {
+            return true;
+        }
         false
     }
 
@@ -497,6 +499,11 @@ impl SemanticAnalyzer {
         // pre-pass. Re-declaration during the accept pass is idempotent.
         self.declare_program_signatures(program);
 
+        // Validate every attribute against the known-attribute registry:
+        // unknown names warn (custom attributes are legal metadata), known
+        // names on a wrong target error out.
+        self.validate_attributes(program);
+
         // Clear impl_methods so that program.accept(self) can freshly register method bodies
         program.accept(self);
 
@@ -509,6 +516,195 @@ impl SemanticAnalyzer {
         }
 
         !self.has_error
+    }
+
+    // ==================== Attribute validation ====================
+
+    /// Attributes the compiler itself consumes, per declaration target.
+    /// Any other attribute is a *custom attribute*: legal, kept as runtime
+    /// metadata (queryable via `builtins::gobol_attr_query`), but unknown
+    /// names produce a warning so typos surface.
+    const KNOWN_FUNC_ATTRS: &'static [&'static str] = &[
+        "debug",
+        "naked",
+        "no_gc",
+        "no_export",
+        "expand",
+        "intrinsic",
+        "dynamic",
+        "attr",
+    ];
+    const KNOWN_STRUCT_ATTRS: &'static [&'static str] = &["no_gc", "no_export"];
+    const KNOWN_TRAIT_ATTRS: &'static [&'static str] = &["no_export"];
+    const KNOWN_ENUM_ATTRS: &'static [&'static str] = &["no_export"];
+    const KNOWN_IMPL_ATTRS: &'static [&'static str] = &["no_gc"];
+    const KNOWN_EXTERN_ATTRS: &'static [&'static str] = &["platform", "link", "header"];
+    const KNOWN_FILE_ATTRS: &'static [&'static str] = &["no_gc", "library_features"];
+
+    fn is_known_attr(name: &str) -> bool {
+        [
+            Self::KNOWN_FUNC_ATTRS,
+            Self::KNOWN_STRUCT_ATTRS,
+            Self::KNOWN_TRAIT_ATTRS,
+            Self::KNOWN_ENUM_ATTRS,
+            Self::KNOWN_IMPL_ATTRS,
+            Self::KNOWN_EXTERN_ATTRS,
+            Self::KNOWN_FILE_ATTRS,
+        ]
+        .concat()
+        .contains(&name)
+    }
+
+    /// Validate one attribute list: unknown names warn; known names on a
+    /// mismatched target error out. Quoting the name in the message lets
+    /// `error_position` locate the attribute token in the source.
+    fn check_attr_list(
+        &mut self,
+        attrs: &[Attribute],
+        target: &str,
+        allowed: &[&str],
+        handlers: &[String],
+    ) {
+        for attr in attrs {
+            if allowed.contains(&attr.name.as_str()) {
+                continue;
+            }
+            // A declared decorator handler: legal on functions, illegal
+            // everywhere else (only functions can be wrapped).
+            if handlers.iter().any(|h| h == &attr.name) {
+                if target != "a function" {
+                    self.error(&format!(
+                        "attribute handler `{}` can only decorate functions, not {}",
+                        attr.name, target
+                    ));
+                }
+                continue;
+            }
+            let quoted = format!("`{}`", attr.name);
+            if Self::is_known_attr(&attr.name) {
+                self.error(&format!(
+                    "attribute {} is not allowed on {}",
+                    quoted, target
+                ));
+            } else {
+                self.warning(&format!(
+                    "unknown attribute {} on {} (custom attributes are kept as runtime metadata)",
+                    quoted, target
+                ));
+            }
+        }
+    }
+
+    /// Validate every attribute in `program` against the known-attribute
+    /// registry. Runs before the body-analysis pass so diagnostics surface
+    /// even when a body would fail for other reasons.
+    ///
+    /// Functions marked `#[attr]` declare *attribute handlers*: applying
+    /// `#[handler_name(args)]` to a function is a decorator application (the
+    /// compiler synthesizes a wrapper), so such attributes are allowed on
+    /// functions and error out on every other target.
+    fn validate_attributes(&mut self, program: &Program) {
+        // Phase 1: collect the declared attribute handlers.
+        let mut handlers: Vec<String> = Vec::new();
+        for stmt in program.get_statements() {
+            if let Some(func) = stmt.as_any().downcast_ref::<Function>()
+                && Attribute::has_attr(func.get_attributes(), "attr")
+            {
+                let name = func.get_name().to_string();
+                if func.get_parameters().map(|p| p.is_empty()).unwrap_or(true) {
+                    self.error(&format!(
+                        "attribute handler `{}` must accept at least the wrapped function as its last parameter",
+                        name
+                    ));
+                }
+                handlers.push(name);
+            }
+        }
+
+        // Phase 2: validate every attribute list.
+        self.check_attr_list(
+            &program.attributes,
+            "the file",
+            Self::KNOWN_FILE_ATTRS,
+            &handlers,
+        );
+        for stmt in program.get_statements() {
+            let any = stmt.as_any();
+            if let Some(func) = any.downcast_ref::<Function>() {
+                self.check_attr_list(
+                    func.get_attributes(),
+                    "a function",
+                    Self::KNOWN_FUNC_ATTRS,
+                    &handlers,
+                );
+            } else if let Some(func) = any.downcast_ref::<ExternFunc>() {
+                self.check_attr_list(
+                    func.get_attributes(),
+                    "an extern function",
+                    Self::KNOWN_FUNC_ATTRS,
+                    &handlers,
+                );
+            } else if let Some(block) = any.downcast_ref::<ExternBlock>() {
+                self.check_attr_list(
+                    block.get_attributes(),
+                    "an extern block",
+                    Self::KNOWN_EXTERN_ATTRS,
+                    &handlers,
+                );
+            } else if let Some(def) = any.downcast_ref::<StructDefinition>() {
+                self.check_attr_list(
+                    def.get_attributes(),
+                    "a struct",
+                    Self::KNOWN_STRUCT_ATTRS,
+                    &handlers,
+                );
+            } else if let Some(def) = any.downcast_ref::<TraitDefinition>() {
+                self.check_attr_list(
+                    def.get_attributes(),
+                    "a trait",
+                    Self::KNOWN_TRAIT_ATTRS,
+                    &handlers,
+                );
+            } else if let Some(def) = any.downcast_ref::<EnumDefinition>() {
+                self.check_attr_list(
+                    def.get_attributes(),
+                    "an enum",
+                    Self::KNOWN_ENUM_ATTRS,
+                    &handlers,
+                );
+            } else if let Some(block) = any.downcast_ref::<ImplBlock>() {
+                self.check_attr_list(
+                    block.get_attributes(),
+                    "an impl block",
+                    Self::KNOWN_IMPL_ATTRS,
+                    &handlers,
+                );
+                for item in block.get_items() {
+                    if let ImplItem::Method(func) = item {
+                        self.check_attr_list(
+                            func.get_attributes(),
+                            "a method",
+                            Self::KNOWN_FUNC_ATTRS,
+                            &handlers,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Report a non-fatal warning: printed immediately (so it shows even
+    /// when analysis succeeds) and surfaced to the LSP as a Warning-severity
+    /// diagnostic via the message prefix. Never sets `has_error`.
+    fn warning(&mut self, msg: &str) {
+        let (line, col) = self.error_position(msg);
+        self.structured_errors
+            .push((line, col, format!("warning: {}", msg)));
+        let formatted = match &self.error_formatter {
+            Some(f) => f.format_error(line, col, 1, "warning", msg, true),
+            None => format!("Warning: {}", msg),
+        };
+        eprintln!("{}", formatted);
     }
 
     /// Pre-declare top-level signatures (functions, structs, enums, traits,
@@ -694,9 +890,9 @@ impl SemanticAnalyzer {
                 .diagnostic_tokens
                 .iter()
                 .find(|token| token.value == needle)
-            {
-                return (token.line, token.col);
-            }
+        {
+            return (token.line, token.col);
+        }
         (1, 0)
     }
 
@@ -1071,13 +1267,15 @@ impl SemanticAnalyzer {
         //    SDK bundle; the filesystem /usr/include no longer exists even
         //    with the Command Line Tools installed. xcrun gives the active
         //    SDK path.
-        if cfg!(target_os = "macos") && path.starts_with("/usr/include/")
-            && let Some(sdk) = Self::macos_sdk_path() {
-                let relocated = sdk.join(path.trim_start_matches('/'));
-                if let Ok(content) = fs::read_to_string(&relocated) {
-                    return Ok((relocated, content));
-                }
+        if cfg!(target_os = "macos")
+            && path.starts_with("/usr/include/")
+            && let Some(sdk) = Self::macos_sdk_path()
+        {
+            let relocated = sdk.join(path.trim_start_matches('/'));
+            if let Ok(content) = fs::read_to_string(&relocated) {
+                return Ok((relocated, content));
             }
+        }
 
         // 3. Relative to the current module directory
         if let Some(ref dir) = self.current_module_dir {
@@ -1418,9 +1616,10 @@ impl SemanticAnalyzer {
                     no_export_names.insert(trait_def.get_name().to_string());
                 }
             } else if let Some(enum_def) = stmt.as_any().downcast_ref::<EnumDefinition>()
-                && Attribute::has_attr(enum_def.get_attributes(), "no_export") {
-                    no_export_names.insert(enum_def.get_name().to_string());
-                }
+                && Attribute::has_attr(enum_def.get_attributes(), "no_export")
+            {
+                no_export_names.insert(enum_def.get_name().to_string());
+            }
         }
 
         // Track top-level names that were declared, for default-export phase.
@@ -1601,9 +1800,11 @@ impl SemanticAnalyzer {
                 self.current_generic_params = prev_impl_generic;
             } else if let Some(extern_block) = stmt.as_any().downcast_ref::<ExternBlock>() {
                 if let Some(lib) = extern_block.get_library()
-                    && lib != "C" && !self.extern_libs.iter().any(|l| l == lib) {
-                        self.extern_libs.push(lib.to_string());
-                    }
+                    && lib != "C"
+                    && !self.extern_libs.iter().any(|l| l == lib)
+                {
+                    self.extern_libs.push(lib.to_string());
+                }
                 for func in extern_block.get_functions() {
                     let func_name = func.get_name().to_string();
                     let return_type = self.get_data_type_from_ast(func.get_return_type());
@@ -1777,6 +1978,56 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn unknown_attribute_warns_but_passes_analysis() {
+        let source = r#"
+            #[my_tool(level = "3")]
+            func tagged(): int { 42 }
+        "#;
+        let mut builder = AstBuilder::new(Lexer::new(source.to_string()));
+        let program = builder.build().expect("expected AST");
+        assert!(!builder.has_error(), "{:?}", builder.get_error_message());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        let passed = analyzer.analyze(&program);
+        // A warning never fails analysis...
+        assert!(passed, "warnings must not fail analysis");
+        assert!(
+            analyzer
+                .structured_errors
+                .iter()
+                .any(|(_, _, msg)| msg.contains("unknown attribute `my_tool`")),
+            "expected an unknown-attribute warning: {:?}",
+            analyzer.structured_errors
+        );
+    }
+
+    #[test]
+    fn builtin_attribute_on_wrong_target_is_an_error() {
+        let source = r#"
+            #[naked]
+            struct Device { id: int }
+        "#;
+        let mut builder = AstBuilder::new(Lexer::new(source.to_string()));
+        let program = builder.build().expect("expected AST");
+        assert!(!builder.has_error(), "{:?}", builder.get_error_message());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        let passed = analyzer.analyze(&program);
+        assert!(
+            !passed,
+            "a known attribute on a mismatched target must fail"
+        );
+        assert!(
+            analyzer
+                .structured_errors
+                .iter()
+                .any(|(_, _, msg)| msg.contains("attribute `naked` is not allowed on a struct")),
+            "expected a target-mismatch error: {:?}",
+            analyzer.structured_errors
+        );
+    }
+
     fn parses_enhanced_link_attribute_arguments() {
         let source = r#"
             #[platform("linux", "unix")]

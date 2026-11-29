@@ -1098,3 +1098,30 @@ fn test_stdlib_gc_test() {
     result.assert_stdout_contains("keep 11 22 33 44");
     result.assert_stdout_contains("GC_RAN");
 }
+
+/// 用例：stdlib/custom_attr_test.gbl | 自定义 attr 保留为运行时元数据 + 未知 attr 警告
+#[test]
+fn test_stdlib_custom_attr_test() {
+    let path = fixture_path("fixtures/stdlib/custom_attr_test.gbl");
+    let result = run_gobol(path.to_str().unwrap(), false);
+    result.assert_success();
+    result.assert_stdout_contains("tagged.my_tool = [level=3]");
+    result.assert_stdout_contains("missing = []");
+    result.assert_stdout_contains("marker = [1]");
+    assert!(
+        result.stderr.contains("unknown attribute `my_unknown`"),
+        "expected an unknown-attribute warning, stderr:\n{}",
+        result.stderr
+    );
+}
+
+/// 用例：stdlib/decorator_test.gbl | #[attr] 装饰器：调用流经处理器
+#[test]
+fn test_stdlib_decorator_test() {
+    let path = fixture_path("fixtures/stdlib/decorator_test.gbl");
+    let result = run_gobol(path.to_str().unwrap(), false);
+    result.assert_success();
+    result.assert_stdout_contains("[enter] double x = 21");
+    result.assert_stdout_contains("[exit ] double r = 42");
+    result.assert_stdout_contains("r = 42");
+}

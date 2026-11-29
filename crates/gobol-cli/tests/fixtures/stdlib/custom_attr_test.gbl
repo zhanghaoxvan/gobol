@@ -1,0 +1,25 @@
+// custom_attr_test.gbl — Custom attributes: kept as runtime metadata.
+//
+// `my_tool` is not a built-in attribute: the compiler keeps it (with its
+// named arguments serialized as "level=3") and publishes it into the
+// runtime metadata registry in main's prologue. `my_unknown` exercises the
+// unknown-attribute warning (printed to stderr; analysis still succeeds).
+#[my_tool(level = "3")]
+func tagged(): int {
+    42
+}
+
+#[my_unknown]
+func also_tagged(): int {
+    0
+}
+
+func main() {
+    var value = builtins::gobol_attr_query("tagged", "my_tool");
+    io::println(@"tagged.my_tool = [{value}]");
+    var missing = builtins::gobol_attr_query("tagged", "no_such_attr");
+    io::println(@"missing = [{missing}]");
+    // Argument-less attributes act as boolean markers (value "1").
+    var marker = builtins::gobol_attr_query("also_tagged", "my_unknown");
+    io::println(@"marker = [{marker}]");
+}

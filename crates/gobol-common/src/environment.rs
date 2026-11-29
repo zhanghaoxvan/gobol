@@ -538,29 +538,33 @@ impl Environment {
             }
         }
         if let DataType::Reference(inner) = target
-            && let DataType::Reference(ref_inner) = source {
-                return Self::is_type_compatible(inner, ref_inner);
-            }
+            && let DataType::Reference(ref_inner) = source
+        {
+            return Self::is_type_compatible(inner, ref_inner);
+        }
         if let DataType::Reference(inner) = source
-            && let DataType::Pointer(ptr_inner) = target {
-                return Self::is_type_compatible(inner, ptr_inner);
-            }
+            && let DataType::Pointer(ptr_inner) = target
+        {
+            return Self::is_type_compatible(inner, ptr_inner);
+        }
 
         // Array(T) is compatible with Struct("Vec") — Vec can be constructed from array
         if let DataType::Struct(name) = target {
             if name == "Vec"
-                && let DataType::Array(_) = source {
-                    return true;
-                }
+                && let DataType::Array(_) = source
+            {
+                return true;
+            }
             if name.starts_with("Vec<") && *source == DataType::Struct("Vec".to_string()) {
                 return true;
             }
         }
         if let DataType::Struct(name) = source
             && name == "Vec"
-                && let DataType::Array(_) = target {
-                    return true;
-                }
+            && let DataType::Array(_) = target
+        {
+            return true;
+        }
         false
     }
 

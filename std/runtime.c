@@ -13,6 +13,7 @@
 #include "runtime/str.c"
 #include "runtime/mem.c"
 #include "runtime/array.c"
+#include "runtime/attr.c"
 #include "runtime/math.c"
 #include "runtime/fs.c"
 #include "runtime/net.c"

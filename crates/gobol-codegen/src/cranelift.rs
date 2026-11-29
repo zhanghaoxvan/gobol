@@ -15,6 +15,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use gobol_common::ast::Attribute;
 use std::collections::{HashMap, HashSet};
 
 /// How a net struct-intrinsic should be lowered: either building a
@@ -85,7 +86,7 @@ impl TypeResolver {
 
     pub fn register_structs(&mut self, structs: &[IRStruct]) {
         for s in structs {
-            if s.attributes.contains(&"no_gc".to_string()) {
+            if s.attributes.iter().any(|a| a.name == "no_gc") {
                 self.no_gc_structs.insert(s.name.clone());
             }
             self.structs.insert(s.name.clone(), s.clone());
@@ -164,6 +165,7 @@ impl TypeResolver {
             ("gobol_gc_collect_now", DataType::None_),
             ("gobol_gc_alloc_count", DataType::Int),
             ("gobol_gc_register_root", DataType::None_),
+            ("gobol_attr_register", DataType::None_),
             ("gobol_malloc", DataType::Int),
             ("gobol_free", DataType::None_),
         ];
@@ -197,7 +199,7 @@ impl TypeResolver {
 
     fn is_enum(&self, name: &str) -> bool {
         self.struct_definition(name)
-            .is_some_and(|definition| definition.attributes.iter().any(|a| a == "__enum"))
+            .is_some_and(|definition| definition.attributes.iter().any(|a| a.name == "__enum"))
     }
 
     fn struct_definition(&self, name: &str) -> Option<&IRStruct> {
@@ -672,7 +674,10 @@ pub struct CraneliftBackend {
     /// Attributes of the function currently being compiled. Drives codegen
     /// decisions such as `naked` (no implicit epilogue) and `no_gc`
     /// (use a non-GC allocator for heap allocations).
-    current_func_attributes: Vec<String>,
+    current_func_attributes: Vec<Attribute>,
+    /// (owner, attr name, serialized value) entries emitted into the runtime
+    /// attribute registry by main's prologue.
+    attr_registrations: Vec<(String, String, String)>,
     /// Struct whose `new` method is currently being compiled, if any.
     current_constructor: Option<String>,
     /// Custom linker entry symbol, emitted without the usual Gobol prefix.
@@ -724,6 +729,33 @@ impl CraneliftBackend {
         // Declare shared storage for module-level mutable `var` globals so
         // every function (including main) reads/writes the same slot.
         self.declare_global_slots(ir);
+
+        // Collect attribute registrations: every function/method attribute
+        // (built-in or custom) becomes a (owner, name, value) entry that
+        // main's prologue publishes into the runtime metadata registry.
+        self.attr_registrations.clear();
+        let push_attrs =
+            |owner: &str, attrs: &[Attribute], out: &mut Vec<(String, String, String)>| {
+                for attr in attrs {
+                    out.push((
+                        owner.to_string(),
+                        attr.name.clone(),
+                        Self::serialize_attr_args(attr),
+                    ));
+                }
+            };
+        for func in &ir.functions {
+            push_attrs(&func.name, &func.attributes, &mut self.attr_registrations);
+        }
+        for imp in &ir.impls {
+            for method in &imp.methods {
+                push_attrs(
+                    &method.name,
+                    &method.attributes,
+                    &mut self.attr_registrations,
+                );
+            }
+        }
 
         // Per-(name, arity) occurrence counter, shared across declare and
         // compile passes so both iterate in identical order and assign the
@@ -918,6 +950,14 @@ impl CraneliftBackend {
         let mut sig = self.module.make_signature();
         sig.params.push(AbiParam::new(types::I64));
         self.declare_import("gobol_gc_register_root", sig);
+
+        // void gobol_attr_register(str, str, str) — publish declaration
+        // metadata into the runtime attribute registry.
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_attr_register", sig);
 
         // ptr gobol_array_new()
         let sig = self.module.make_signature();
@@ -1229,7 +1269,7 @@ impl CraneliftBackend {
         f: &IRFunction,
         occurrence_idx: usize,
     ) -> Result<(), String> {
-        let is_extern = f.attributes.contains(&"extern".to_string());
+        let is_extern = f.attributes.iter().any(|a| a.name == "extern");
         let arity = f.params.len();
         // Variadic extern "C" functions are never declared with a fixed
         // signature — per-arity stubs are declared lazily at call sites.
@@ -1244,7 +1284,7 @@ impl CraneliftBackend {
         // Intrinsic functions (e.g., int::add, int::sub) have no body — they are
         // inlined at call sites via try_intrinsic_method. Do not declare them as
         // Export functions; the linker would complain about missing definitions.
-        if f.attributes.iter().any(|a| a == "intrinsic") {
+        if f.attributes.iter().any(|a| a.name == "intrinsic") {
             return Ok(());
         }
 
@@ -1265,7 +1305,11 @@ impl CraneliftBackend {
         // qualified name, leading the linker to ask for `builtins::gobol_print`
         // while runtime.c only exports `gobol_print`.
         let sym = if is_extern {
-            match f.attributes.iter().find_map(|a| a.strip_prefix("extern:")) {
+            match f
+                .attributes
+                .iter()
+                .find_map(|a| a.name.strip_prefix("extern:"))
+            {
                 Some(explicit) => explicit.to_string(),
                 None => f.name.rsplit("::").next().unwrap_or(&f.name).to_string(),
             }
@@ -1365,13 +1409,13 @@ impl CraneliftBackend {
     ) -> Result<(), String> {
         // Intrinsic functions (bodyless declarations backed by the C runtime)
         // are dispatched directly at call sites — never compile a body for them.
-        if ir_func.attributes.iter().any(|a| a == "intrinsic") {
+        if ir_func.attributes.iter().any(|a| a.name == "intrinsic") {
             return Ok(());
         }
         // Extern "C" functions are imports — they have no body to compile.
         // Their linker symbol is the bare C name (registered in
         // declare_user_function), so func_symbol() would compute a wrong key.
-        if ir_func.attributes.contains(&"extern".to_string()) {
+        if ir_func.attributes.iter().any(|a| a.name == "extern") {
             return Ok(());
         }
         self.reset_function_state(ir_func.return_type.clone());
@@ -1515,6 +1559,31 @@ impl CraneliftBackend {
                     }
                 }
 
+                // Publish declaration metadata into the runtime attribute
+                // registry before any user code can query it.
+                if !self.no_runtime {
+                    let registrations = self.attr_registrations.clone();
+                    for (owner, name, value) in &registrations {
+                        let owner_ptr = self.translate_expr(
+                            &mut bcx,
+                            &IRExpr::Literal(LitValue::Str(owner.clone())),
+                        )?;
+                        let name_ptr = self.translate_expr(
+                            &mut bcx,
+                            &IRExpr::Literal(LitValue::Str(name.clone())),
+                        )?;
+                        let value_ptr = self.translate_expr(
+                            &mut bcx,
+                            &IRExpr::Literal(LitValue::Str(value.clone())),
+                        )?;
+                        self.call_runtime(
+                            &mut bcx,
+                            "gobol_attr_register",
+                            &[owner_ptr, name_ptr, value_ptr],
+                        );
+                    }
+                }
+
                 // Initialize module-level mutable `var` globals before running
                 // any user code in main.
                 self.translate_global_inits(&mut bcx)?;
@@ -1561,13 +1630,36 @@ impl CraneliftBackend {
 
     /// Record the attributes of the function about to be compiled so codegen
     /// can consult them (e.g. `naked`, `no_gc`).
-    fn set_current_func_attributes(&mut self, attrs: &[String]) {
+    /// Canonical serialization of an attribute's arguments for the runtime
+    /// registry: primary value if present, else named args as
+    /// "key=value;key=value", else positional values joined with ';'.
+    /// Argument-less attributes serialize to "1" so they act as boolean
+    /// markers distinguishable from an unregistered attribute.
+    fn serialize_attr_args(attr: &Attribute) -> String {
+        if let Some(value) = &attr.value {
+            return value.clone();
+        }
+        if !attr.named.is_empty() {
+            return attr
+                .named
+                .iter()
+                .map(|(key, value)| format!("{}={}", key, value))
+                .collect::<Vec<_>>()
+                .join(";");
+        }
+        if !attr.values.is_empty() {
+            return attr.values.join(";");
+        }
+        "1".to_string()
+    }
+
+    fn set_current_func_attributes(&mut self, attrs: &[Attribute]) {
         self.current_func_attributes = attrs.to_vec();
     }
 
     /// True when the function currently being compiled carries `attr`.
     fn current_func_has_attr(&self, attr: &str) -> bool {
-        self.current_func_attributes.iter().any(|a| a == attr)
+        self.current_func_attributes.iter().any(|a| a.name == attr)
     }
 
     /// True when allocations in the current function should bypass the GC.
@@ -2399,6 +2491,7 @@ impl CraneliftBackend {
             entry_point: None,
             debugger_enabled: false,
             no_runtime: false,
+            attr_registrations: Vec::new(),
         })
     }
 

@@ -1,3 +1,11 @@
+
+
+#[path = "cranelift/expressions.rs"]
+mod expressions;
+
+#[path = "cranelift/statements.rs"]
+mod statements;
+
 // cranelift.rs — AOT backend. Lowers GobolIR to native machine code via Cranelift ObjectModule.
 //
 // Supports the Gobol grammar: variables (var/val) with type inference, all
@@ -6,17 +14,35 @@
 // functions & method calls, structs (heap-allocated, field access), arrays
 // (via a small runtime), string concatenation, and casts.
 use crate::environment::DataType;
+
+
 use crate::ir::*;
+
+
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+
+
 use cranelift_codegen::ir::{
     self, AbiParam, BlockArg, Inst, InstBuilder, MemFlagsData, StackSlot, StackSlotData,
     StackSlotKind, types,
 };
+
+
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+
+
 use cranelift_module::{DataDescription, Linkage, Module};
+
+
 use cranelift_object::{ObjectBuilder, ObjectModule};
+
+
 use gobol_common::ast::Attribute;
+
+
 use std::collections::{HashMap, HashSet};
+
+
 
 /// How a net struct-intrinsic should be lowered: either building a
 /// `Result<_, str>` value in code, exposing a raw loaded payload value, or
@@ -32,6 +58,8 @@ enum NetIntrinsicKind {
     Plain,
 }
 
+
+
 /// The type of the Ok payload inside a net-returned `Result<_, str>`.
 #[derive(Clone, Copy, PartialEq)]
 enum OkPayload {
@@ -46,6 +74,8 @@ enum OkPayload {
     /// Unit (no payload) — `Result<(), str>`.
     Unit,
 }
+
+
 
 // ==================== TypeResolver ====================
 
@@ -68,6 +98,8 @@ pub struct TypeResolver {
     /// variable name -> type (per-function, reset between functions)
     var_types: HashMap<String, DataType>,
 }
+
+
 
 impl TypeResolver {
     pub fn new() -> Self {
@@ -195,6 +227,19 @@ impl TypeResolver {
             || self
                 .no_gc_structs
                 .contains(name.split('<').next().unwrap_or(name))
+    }
+
+    fn is_generic_enum(&self, name: &str) -> bool {
+        let Some(definition) = self.struct_definition(name) else {
+            return false;
+        };
+        let base_name = name.split('<').next().unwrap_or(name);
+        let is_generic = !definition.generic_params.is_empty()
+            || self
+                .structs
+                .get(base_name)
+                .is_some_and(|base| !base.generic_params.is_empty());
+        is_generic && definition.attributes.iter().any(|a| a.name == "__enum")
     }
 
     fn is_enum(&self, name: &str) -> bool {
@@ -521,11 +566,15 @@ impl TypeResolver {
     }
 }
 
+
+
 impl Default for TypeResolver {
     fn default() -> Self {
         Self::new()
     }
 }
+
+
 
 // ==================== Variadic stubs ====================
 
@@ -547,6 +596,8 @@ pub struct VariadicStub {
     /// The function's return type.
     pub return_type: DataType,
 }
+
+
 
 impl VariadicStub {
     /// Symbol name used in the object file and the C stub file.
@@ -625,6 +676,8 @@ impl VariadicStub {
     }
 }
 
+
+
 // ==================== Backend ====================
 
 pub struct CraneliftBackend {
@@ -687,6 +740,8 @@ pub struct CraneliftBackend {
     /// GC runtime is absent, so no root registration is emitted.
     no_runtime: bool,
 }
+
+
 
 impl CraneliftBackend {
     /// Compile the IR to JIT machine code. After this, `get_function_ptr` works.
@@ -1690,10 +1745,6 @@ impl CraneliftBackend {
     }
 }
 
-#[path = "cranelift/expressions.rs"]
-mod expressions;
-#[path = "cranelift/statements.rs"]
-mod statements;
 
 impl CraneliftBackend {
     fn translate_member_access(
@@ -1711,7 +1762,29 @@ impl CraneliftBackend {
                 member[1..].parse::<i64>().unwrap_or(0) * 8 + 8
             };
             let addr = self.field_addr(bcx, obj_val, offset);
-            return Ok(self.call_runtime(bcx, "gobol_mem_load", &[addr]));
+            let value = self.call_runtime(bcx, "gobol_mem_load", &[addr]);
+            let field_type = match &obj_ty {
+                DataType::Struct(struct_name) if member != "_tag" => {
+                    let declared_type = self.type_resolver.field_type(struct_name, member);
+                    // Enum payload slots are word-typed in the IR; generic
+                    // Result methods must reinterpret a float payload by bits.
+                    if declared_type == DataType::Int
+                        && self.return_type == DataType::Float
+                        && matches!(object, IRExpr::Variable(name) if name == "self")
+                        && self.type_resolver.is_generic_enum(struct_name)
+                    {
+                        DataType::Float
+                    } else {
+                        declared_type
+                    }
+                }
+                _ => DataType::Int,
+            };
+            return Ok(match field_type {
+                DataType::Float => bcx.ins().bitcast(types::F64, MemFlagsData::new(), value),
+                DataType::Bool | DataType::Byte => bcx.ins().ireduce(types::I8, value),
+                _ => value,
+            });
         }
         if let Ok(index) = member.parse::<i64>() {
             let arr = self.translate_expr(bcx, object)?;
@@ -2272,7 +2345,7 @@ impl CraneliftBackend {
         from: &DataType,
         to: &DataType,
     ) -> Result<ir::Value, String> {
-        if from == to {
+        if bcx.func.dfg.value_type(v) == self.data_type_to_clif(to)? || from == to {
             return Ok(v);
         }
         Ok(match (from, to) {
@@ -3031,6 +3104,8 @@ impl CraneliftBackend {
     }
 }
 
+
+
 // ==================== Link options & linker detection ====================
 
 /// Options driving the final link step. Selects the right linker for the
@@ -3058,6 +3133,8 @@ pub struct LinkOptions {
     pub debugger: bool,
 }
 
+
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkSpec {
     pub name: String,
@@ -3066,6 +3143,8 @@ pub struct LinkSpec {
     pub version: Option<String>,
     pub optional: bool,
 }
+
+
 
 impl LinkOptions {
     /// Defaults for a hosted build on the current host platform.
@@ -3081,6 +3160,8 @@ impl LinkOptions {
         }
     }
 }
+
+
 
 fn link_spec_args(spec: &LinkSpec, target: &str, msvc: bool) -> Vec<String> {
     let name = spec.rename.as_deref().unwrap_or(&spec.name);
@@ -3115,6 +3196,8 @@ fn link_spec_args(spec: &LinkSpec, target: &str, msvc: bool) -> Vec<String> {
     vec![format!("-l{}", library)]
 }
 
+
+
 fn optional_link_available(spec: &LinkSpec, target: &str) -> bool {
     let requested = spec.rename.as_deref().unwrap_or(&spec.name);
     let mut candidates = Vec::new();
@@ -3137,20 +3220,28 @@ fn optional_link_available(spec: &LinkSpec, target: &str) -> bool {
     candidates.iter().any(|path| path.is_file())
 }
 
+
+
 /// The host target triple as a string (e.g. `x86_64-unknown-linux-gnu`).
 pub fn host_target_string() -> String {
     target_lexicon::HOST.to_string()
 }
+
+
 
 /// True for any Windows target triple.
 pub fn target_is_windows(target: &str) -> bool {
     target.contains("windows")
 }
 
+
+
 /// True for the MSVC ABI (Windows) target triple.
 pub fn target_is_msvc(target: &str) -> bool {
     target.contains("windows-msvc")
 }
+
+
 
 /// True for `no_std` / bare-metal targets (triple ends in `none`).
 pub fn target_is_bare_metal(target: &str) -> bool {
@@ -3292,6 +3383,7 @@ mod link_tests {
         let function = |name: &str| IRFunction {
             name: name.to_string(),
             generic_params: Vec::new(),
+            generic_bounds: Vec::new(),
             params: Vec::new(),
             return_type: DataType::None_,
             body: Some(IRBlock {
@@ -3326,6 +3418,8 @@ mod link_tests {
     }
 }
 
+
+
 /// Append `.exe` to `name` for Windows targets when it isn't already present.
 pub fn ensure_exe_extension(target: &str, name: &str) -> String {
     if !target_is_windows(target) {
@@ -3336,6 +3430,8 @@ pub fn ensure_exe_extension(target: &str, name: &str) -> String {
     }
     format!("{}.exe", name)
 }
+
+
 
 /// Kind of linker selected for a target triple.
 enum LinkerKind {
@@ -3348,6 +3444,8 @@ enum LinkerKind {
     /// link script and no C runtime.
     BareLd,
 }
+
+
 
 /// Run `rustc --print sysroot` to locate the Rust installation root. Produces
 /// a clear, actionable error message when Rust isn't installed.
@@ -3366,6 +3464,8 @@ pub fn rust_sysroot() -> Result<std::path::PathBuf, String> {
     Ok(std::path::PathBuf::from(s))
 }
 
+
+
 /// The friendly error shown when the Rust toolchain (and thus a linker)
 /// can't be located.
 pub fn rust_not_installed_error() -> String {
@@ -3379,6 +3479,8 @@ pub fn rust_not_installed_error() -> String {
         .to_string()
 }
 
+
+
 fn msvc_toolchain_missing_error() -> String {
     "MSVC C compiler not found. The MSVC link path requires a C compiler\n\
      (cl.exe or clang-cl.exe) to compile the Gobol runtime.\n\
@@ -3387,6 +3489,8 @@ fn msvc_toolchain_missing_error() -> String {
      to use the MinGW (GNU) toolchain instead, which bundles gcc.exe."
         .to_string()
 }
+
+
 
 /// Locate an executable on `PATH`. A minimal reimplementation of `which`.
 fn which(exe: &str) -> Option<std::path::PathBuf> {
@@ -3406,6 +3510,8 @@ fn which(exe: &str) -> Option<std::path::PathBuf> {
     }
     None
 }
+
+
 
 /// Locate an executable by searching the `PATH` entry found inside a
 /// `cc::Tool`-style env overlay. Used to resolve `link.exe` from the MSVC
@@ -3429,6 +3535,8 @@ fn which_in_env(
     None
 }
 
+
+
 fn msvc_linker_for_tool(tool: &crate::toolchain::CcTool) -> Option<std::path::PathBuf> {
     if !tool.is_msvc {
         return None;
@@ -3443,6 +3551,8 @@ fn msvc_linker_for_tool(tool: &crate::toolchain::CcTool) -> Option<std::path::Pa
     let linker = compiler.with_file_name("link.exe");
     linker.is_file().then_some(linker)
 }
+
+
 
 /// Detect the linker for a target triple string. Returns the linker path and
 /// the kind of link command to build.
@@ -3529,6 +3639,8 @@ fn detect_linker(target: &str) -> Result<(std::path::PathBuf, LinkerKind), Strin
         target
     ))
 }
+
+
 
 /// Map a Gobol builtin call name to its runtime function.
 fn builtin_runtime(name: &str) -> Option<&'static str> {

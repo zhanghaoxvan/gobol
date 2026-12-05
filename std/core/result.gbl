@@ -1,8 +1,28 @@
 #![library_features(hidden = true)]
 
+trait Try<Output, Residual> {
+    func is_residual(self): bool
+    func into_output(self): Output
+    func into_residual(self): Residual
+}
+
 enum Result<T, E> {
     Ok(T),
     Err(E),
+}
+
+impl<T, E> Try<T, E> for Result<T, E> {
+    func is_residual(self): bool {
+        self.is_err()
+    }
+
+    func into_output(self): T {
+        self._0
+    }
+
+    func into_residual(self): E {
+        self._0
+    }
 }
 
 impl<T, E> Result<T, E> {

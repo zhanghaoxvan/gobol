@@ -1,4 +1,8 @@
+
+
 use super::*;
+
+
 
 impl AstVisitor for SemanticAnalyzer {
     fn visit_ast_node(&mut self, _node: &dyn AstNode) {}
@@ -96,6 +100,36 @@ impl AstVisitor for SemanticAnalyzer {
     fn visit_impl_block(&mut self, node: &ImplBlock) {
         #[cfg(debug_assertions)]
         println!("  Impl block for: {}", node.get_struct_name());
+
+        if let Some(trait_name) = node.get_trait_name()
+            && !self
+                .pending_trait_impls
+                .iter()
+                .any(|(struct_name, pending_trait, _)| {
+                    struct_name == node.get_struct_name() && pending_trait == trait_name
+                })
+        {
+            let method_names = node
+                .get_items()
+                .iter()
+                .filter_map(|item| match item {
+                    ImplItem::Method(function) | ImplItem::Convert(function) => {
+                        if self.build_mode == BuildMode::Release
+                            && Attribute::has_attr(function.get_attributes(), "debug")
+                        {
+                            None
+                        } else {
+                            Some(function.get_name().to_string())
+                        }
+                    }
+                })
+                .collect();
+            self.pending_trait_impls.push((
+                node.get_struct_name().to_string(),
+                trait_name.to_string(),
+                method_names,
+            ));
+        }
 
         // If this is `impl Trait for Type`, only validate if the trait has
         // already been loaded. Otherwise defer to validate_trait_impls()
@@ -231,15 +265,7 @@ impl AstVisitor for SemanticAnalyzer {
         #[cfg(debug_assertions)]
         println!("  Trait definition: {}", node.get_name());
 
-        let methods: Vec<TraitMethodSig> = node
-            .get_methods()
-            .iter()
-            .map(|m| TraitMethodSig {
-                name: m.name.clone(),
-                param_count: m.parameters.len(),
-                dynamic: Attribute::has_attr(&m.attributes, "dynamic"),
-            })
-            .collect();
+        let methods = self.trait_method_signatures(node);
         self.trait_defs.insert(
             node.get_name().to_string(),
             TraitDefInfo {
@@ -479,6 +505,14 @@ impl AstVisitor for SemanticAnalyzer {
             }
         }
         self.current_generic_params = combined;
+        let prev_generic_bounds = self.current_generic_bounds.clone();
+        let prev_bound_method_signatures = self.current_bound_method_signatures.clone();
+        for (type_param, traits) in node.get_generic_bounds() {
+            self.current_generic_bounds
+                .entry(type_param.clone())
+                .or_default()
+                .extend(traits.iter().cloned());
+        }
 
         let return_type = self.get_data_type_from_ast(node.get_return_type());
 
@@ -492,6 +526,8 @@ impl AstVisitor for SemanticAnalyzer {
             ));
             self.current_impl_struct = prev_impl;
             self.current_generic_params = prev_generic_params;
+            self.current_generic_bounds = prev_generic_bounds;
+            self.current_bound_method_signatures = prev_bound_method_signatures;
             return;
         }
 
@@ -506,11 +542,16 @@ impl AstVisitor for SemanticAnalyzer {
         let prev_return_type = self.current_function_return_type.clone();
         let prev_has_return = self.has_return_statement;
 
-        self.current_function = func_name;
+        self.current_function = func_name.clone();
         self.current_function_return_type = return_type.clone();
         self.has_return_statement = false;
 
         self.env.enter_scope();
+        self.register_generic_bound_methods(node.get_generic_bounds());
+
+        if !node.get_generic_params().is_empty() && self.current_impl_struct.is_none() {
+            self.record_generic_signature(&func_name, node, return_type.clone());
+        }
 
         // Parameters
         if let Some(params) = node.get_parameters() {
@@ -561,6 +602,8 @@ impl AstVisitor for SemanticAnalyzer {
         self.current_function_return_type = prev_return_type;
         self.has_return_statement = prev_has_return;
         self.current_generic_params = prev_generic_params;
+        self.current_generic_bounds = prev_generic_bounds;
+        self.current_bound_method_signatures = prev_bound_method_signatures;
     }
 
     fn visit_lambda(&mut self, node: &Lambda) {
@@ -2128,6 +2171,33 @@ impl AstVisitor for SemanticAnalyzer {
                         self.type_stack.pop();
                     }
                 }
+                if let Some(DataType::Function {
+                    parameters,
+                    return_type,
+                }) = self
+                    .current_bound_method_signatures
+                    .get(&full_name)
+                    .cloned()
+                {
+                    if parameters.len() != arg_types.len() {
+                        self.error(&format!(
+                            "Trait method '{}' expects {} argument(s), got {}",
+                            func_name,
+                            parameters.len(),
+                            arg_types.len()
+                        ));
+                    }
+                    for (expected, actual) in parameters.iter().zip(&arg_types) {
+                        self.check_type_compatibility(
+                            expected.clone(),
+                            actual.clone(),
+                            &format!("trait method '{}' argument", func_name),
+                        );
+                    }
+                    self.type_stack.push(*return_type);
+                    return;
+                }
+                self.validate_generic_bounds_for_call(&full_name, &func_name, &arg_types);
                 if let DataType::Function {
                     parameters,
                     return_type,
@@ -2355,30 +2425,58 @@ impl AstVisitor for SemanticAnalyzer {
     }
 
     fn visit_try_operator(&mut self, node: &TryOperator) {
-        // Visit the inner expression to get its type
         if let Some(inner) = node.get_inner() {
             inner.accept(self);
             let inner_type = self.get_current_type();
             self.type_stack.pop();
 
-            // The ? operator works on Result<T, E>.
-            // For now, since Result is a struct, we check if the type is
-            // DataType::Struct("Result"). The result type of expr? is T
-            // (the inner value type). Since all values are i64 at the
-            // Cranelift level, we can safely return Int as the type.
-            if let DataType::Struct(ref sname) = inner_type
-                && sname == "Result"
-            {
-                // Result<T, E> ? → T (represented as Int at runtime)
-                self.type_stack.push(DataType::Int);
+            let (operand_name, operand_args) = match &inner_type {
+                DataType::Struct(name) => (
+                    name.split('<').next().unwrap_or(name),
+                    self.generic_struct_arguments(name),
+                ),
+                _ => ("", Vec::new()),
+            };
+            if operand_name != "Result" || operand_args.len() != 2 {
+                self.error(&format!(
+                    "The '?' operator requires Result<T, E>, got {}",
+                    data_type_to_string(inner_type)
+                ));
+                self.type_stack.push(DataType::Unknown);
                 return;
             }
 
-            self.error(&format!(
-                "The '?' operator requires Result<T, E>, got {}",
-                data_type_to_string(inner_type.clone())
-            ));
-            self.type_stack.push(DataType::Unknown);
+            let (return_name, return_args) = match &self.current_function_return_type {
+                DataType::Struct(name) => (
+                    name.split('<').next().unwrap_or(name),
+                    self.generic_struct_arguments(name),
+                ),
+                _ => ("", Vec::new()),
+            };
+            if self.current_function.is_empty() || return_name != "Result" || return_args.len() != 2
+            {
+                self.error(
+                    "The '?' operator can only be used in a function returning Result<T, E>",
+                );
+                self.type_stack.push(DataType::Unknown);
+                return;
+            }
+
+            let operand_error = &operand_args[1];
+            let return_error = &return_args[1];
+            if !matches!(operand_error, DataType::Unknown)
+                && !matches!(return_error, DataType::Unknown)
+                && !Environment::is_type_compatible(return_error, operand_error)
+            {
+                self.error(&format!(
+                    "The '?' operator error type '{}' is incompatible with the function error type '{}'",
+                    operand_error, return_error
+                ));
+                self.type_stack.push(operand_args[0].clone());
+                return;
+            }
+
+            self.type_stack.push(operand_args[0].clone());
         } else {
             self.type_stack.push(DataType::Unknown);
         }

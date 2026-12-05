@@ -1,9 +1,18 @@
 #![allow(dead_code)]
 
+
 use crate::ast::*;
+
+
 use crate::error::ErrorFormatter;
+
+
 use crate::lexer::Lexer;
+
+
 use crate::token::{Token, TokenType};
+
+
 
 pub struct AstBuilder {
     tokens: Vec<Token>,
@@ -28,6 +37,8 @@ pub struct AstBuilder {
     /// defeat relative resolution).
     inject_prelude: bool,
 }
+
+
 
 impl AstBuilder {
     pub fn new(mut lexer: Lexer) -> Self {
@@ -1334,27 +1345,8 @@ impl AstBuilder {
 
         // Method-level generic params: `func map<U>(self, f: ...)` — the `<U>`
         // sits between the method name and its parameter list.
-        let mut generic_params = Vec::new();
-        if self.match_value("<") {
-            self.advance();
-            while !self.match_value(">") && !self.error_occurred {
-                if self.is_name_token() {
-                    generic_params.push(self.current_token().value.clone());
-                    self.advance();
-                    if self.match_value(",") {
-                        self.advance();
-                    }
-                } else if self.match_value("<") || self.match_value(">") {
-                    if self.match_value(">") {
-                        break;
-                    }
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            self.consume_value(">", "Expected '>' closing method generic params");
-        }
+        let (generic_params, generic_bounds) =
+            self.parse_function_generic_params("Expected '>' closing method generic params");
 
         self.consume_value("(", "Expected '(' for method parameters");
 
@@ -1381,7 +1373,8 @@ impl AstBuilder {
 
         let func = Function::new(method_name, params, return_type, body)
             .with_attributes(attrs)
-            .with_generic_params(generic_params);
+            .with_generic_params(generic_params)
+            .with_generic_bounds(generic_bounds);
         Some(func)
     }
 
@@ -1399,28 +1392,8 @@ impl AstBuilder {
         self.advance();
 
         // Handle <T> generic params on functions
-        let mut generic_params = Vec::new();
-        if self.match_value("<") {
-            self.advance();
-            while !self.match_value(">") && !self.error_occurred {
-                if self.match_type(&TokenType::Identifier) {
-                    generic_params.push(self.current_token().value.clone());
-                    self.advance();
-                    if self.match_value(",") {
-                        self.advance();
-                    }
-                } else if self.match_value("<") || self.match_value(">") {
-                    // Nested generics: skip token but break if it's the closing >
-                    if self.match_value(">") {
-                        break;
-                    }
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            self.consume_value(">", "Expected '>' closing generic params");
-        }
+        let (generic_params, generic_bounds) =
+            self.parse_function_generic_params("Expected '>' closing generic params");
 
         self.consume_value("(", "Expected '(' after function name");
 
@@ -1448,8 +1421,61 @@ impl AstBuilder {
 
         let func = Function::new(func_name, params, return_type, body)
             .with_generic_params(generic_params)
+            .with_generic_bounds(generic_bounds)
             .with_attributes(attrs);
         Some(Box::new(func))
+    }
+
+    fn parse_function_generic_params(
+        &mut self,
+        closing_error: &str,
+    ) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+        let mut params = Vec::new();
+        let mut bounds = Vec::new();
+        if !self.match_value("<") {
+            return (params, bounds);
+        }
+
+        self.advance();
+        while !self.match_value(">") && !self.error_occurred {
+            if !self.is_name_token() {
+                break;
+            }
+            let param = self.current_token().value.clone();
+            self.advance();
+            params.push(param.clone());
+
+            if self.match_value(":") {
+                self.advance();
+                let mut traits = Vec::new();
+                loop {
+                    if let Some(trait_name) = self.parse_qualified_name() {
+                        let trait_args = self.try_parse_generic_args();
+                        traits.push(match trait_args {
+                            Some(args) => format!("{}<{}>", trait_name, args.join(", ")),
+                            None => trait_name,
+                        });
+                    } else {
+                        self.log_error("Expected trait name after generic bound");
+                        break;
+                    }
+                    if self.match_value("+") {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                bounds.push((param, traits));
+            }
+
+            if self.match_value(",") {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.consume_value(">", closing_error);
+        (params, bounds)
     }
 
     fn parse_parameter_list(&mut self) -> Option<Vec<Box<Parameter>>> {
@@ -3031,6 +3057,8 @@ impl AstBuilder {
         Some(Box::new(FunctionCall::new(Some(callee), args)))
     }
 }
+
+
 
 // Helpers out of the AST builder
 

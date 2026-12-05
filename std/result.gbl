@@ -4,16 +4,33 @@
 // struct with _tag (0 = Ok, 1 = Err) and a shared _0 payload slot.
 // Variant constructors Ok(value) and Err(error) are auto-generated.
 //
-// The ? operator desugars at the IR level to:
-//   let __tmp = expr;
-//   if __tmp._tag == 1 { return __tmp; }
-//   __tmp.take()
+// The ? operator uses the Try protocol below; enum layout details stay here.
 
 #![library_features(hidden = true)]
+
+trait Try<Output, Residual> {
+    func is_residual(self): bool
+    func into_output(self): Output
+    func into_residual(self): Residual
+}
 
 enum Result<T, E> {
     Ok(T),
     Err(E),
+}
+
+impl<T, E> Try<T, E> for Result<T, E> {
+    func is_residual(self): bool {
+        self.is_err()
+    }
+
+    func into_output(self): T {
+        self.take()
+    }
+
+    func into_residual(self): E {
+        self._0
+    }
 }
 
 impl<T, E> Result<T, E> {

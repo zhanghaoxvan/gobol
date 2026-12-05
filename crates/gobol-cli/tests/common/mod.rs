@@ -113,7 +113,7 @@ fn run_gobol_with_args_and_stdin(
 
     let temp_dir = std::env::temp_dir();
     let uid = unique_id();
-    let temp_bin = temp_dir.join(format!("gobol_test_bin_{}.out", uid));
+    let temp_bin = temp_dir.join(format!("gobol_test_bin_{}_{}.out", std::process::id(), uid));
 
     // Run the prebuilt gobol binary directly (avoid `cargo run` which
     // contends on the target dir lock when tests run in parallel).
@@ -227,7 +227,7 @@ fn run_inline_test_with_args_and_stdin(
 ) -> TestResult {
     let temp_dir = std::env::temp_dir();
     let uid = unique_id();
-    let file_path = temp_dir.join(format!("gobol_inline_{}.gbl", uid));
+    let file_path = temp_dir.join(format!("gobol_inline_{}_{}.gbl", std::process::id(), uid));
     fs::write(&file_path, content).unwrap();
     let res = run_gobol_with_args_and_stdin(file_path.to_str().unwrap(), args, stdin);
     let _ = fs::remove_file(file_path);

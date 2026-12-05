@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const MODULE_IR_CACHE_VERSION: u32 = 20;
+const MODULE_IR_CACHE_VERSION: u32 = 21;
 
 #[derive(Serialize, Deserialize)]
 struct ModuleIrCache {
@@ -848,7 +848,15 @@ fn main() {
     }
 
     let mut monomorphizer = gobol::ir::Monomorphizer::new();
-    let mut concrete_ir = monomorphizer.monomorphize(&ir);
+    let mut concrete_ir = match monomorphizer.monomorphize(&ir) {
+        Ok(concrete_ir) => concrete_ir,
+        Err(errors) => {
+            for error in errors {
+                eprintln!("{}", format!("Monomorphization failed: {}", error).red());
+            }
+            process::exit(1);
+        }
+    };
     // Apply `#[attr]`-declared runtime decorators (wrap + redirect calls).
     if let Err(msg) = gobol::ir::apply_attribute_decorators(&mut concrete_ir) {
         eprintln!("{}", format!("Attribute decoration failed: {}", msg).red());

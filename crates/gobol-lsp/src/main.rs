@@ -1,3 +1,5 @@
+
+
 // gobol-lsp.rs — Gobol Language Server (LSP) for VS Code / any LSP client.
 //
 // Provides:
@@ -12,21 +14,49 @@
 // queries, since AST nodes don't currently carry source positions.
 
 use std::collections::HashMap;
+
+
 use std::path::{Path, PathBuf};
+
+
 use std::sync::Arc;
+
+
 use std::time::Duration;
 
+
+
 use tokio::io::{stdin, stdout};
+
+
 use tokio::sync::RwLock;
+
+
 use tower_lsp::jsonrpc::Result;
+
+
 use tower_lsp::lsp_types::*;
+
+
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
+
+
 use gobol_common::token::{Token, TokenType};
+
+
 use gobol_frontend::ast_builder::AstBuilder;
+
+
 use gobol_frontend::error::ErrorFormatter;
+
+
 use gobol_frontend::lexer::Lexer;
+
+
 use gobol_frontend::semantic_analyzer::SemanticAnalyzer;
+
+
 
 // ==================== Semantic Tokens ====================
 // rust-analyzer-style automatic semantic highlighting. The LSP
@@ -56,6 +86,8 @@ static SEMANTIC_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::OPERATOR,
 ];
 
+
+
 static SEMANTIC_MODIFIERS: &[SemanticTokenModifier] = &[
     SemanticTokenModifier::DECLARATION,
     SemanticTokenModifier::DEFINITION,
@@ -63,6 +95,8 @@ static SEMANTIC_MODIFIERS: &[SemanticTokenModifier] = &[
     SemanticTokenModifier::STATIC,
     SemanticTokenModifier::DEFAULT_LIBRARY,
 ];
+
+
 
 // ==================== Symbol Index ====================
 
@@ -81,6 +115,8 @@ enum SymKind {
     StaticFunc,
     TypeAlias,
 }
+
+
 
 impl SymKind {
     fn label(&self) -> &'static str {
@@ -135,6 +171,8 @@ impl SymKind {
     }
 }
 
+
+
 #[derive(Clone, Debug)]
 struct SymbolEntry {
     name: String,
@@ -148,6 +186,8 @@ struct SymbolEntry {
     /// `#[deprecated("msg")]` attribute message, when the symbol is deprecated.
     deprecated_msg: Option<String>,
 }
+
+
 
 /// Parsed signature of a callable, used by signature help and inlay hints.
 #[derive(Clone, Debug, Default)]
@@ -166,6 +206,8 @@ struct FuncSignature {
     doc: Option<String>,
 }
 
+
+
 /// The scope a declaration belongs to, from the most to the least specific.
 /// Symbol resolution walks these in order, so that a local always hides a
 /// same-named global, and a global a same-named `impl` method.
@@ -180,6 +222,8 @@ enum SymScope {
     Method,
 }
 
+
+
 /// How the identifier under the cursor is written, which decides what it
 /// can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +235,8 @@ enum ReferenceKind {
     /// A qualified path `Vec::index`, which never names a local.
     Qualified,
 }
+
+
 
 // ==================== Document State ====================
 
@@ -206,6 +252,8 @@ struct DocState {
     /// `infer_expr_type` so `var z = add(x, y)` hints `z: int` instead of `z: add`.
     func_types: std::collections::HashMap<String, String>,
 }
+
+
 
 impl DocState {
     /// Find the token at a given LSP position (0-based line, 0-based character).
@@ -561,6 +609,8 @@ impl DocState {
     }
 }
 
+
+
 // ==================== Semantic Token Builder ====================
 
 /// Collect the absolute (line, col) positions of module-name identifiers in
@@ -608,10 +658,14 @@ fn import_module_token_positions(tokens: &[Token]) -> std::collections::HashSet<
     set
 }
 
+
+
 /// Look up a symbol declared exactly at (line, col).
 fn find_symbol_at(symbols: &[SymbolEntry], line: i32, col: i32) -> Option<&SymbolEntry> {
     symbols.iter().find(|s| s.line == line && s.col == col)
 }
+
+
 
 /// Map a `SymKind` to a semantic-token-type index (position in SEMANTIC_TYPES)
 /// and the modifier bitset for its definition.
@@ -635,6 +689,8 @@ fn symbol_semantic(kind: &SymKind) -> (u32, u32) {
     }
 }
 
+
+
 fn semantic_scope_path_at(tokens: &[Token], line: i32, col: i32) -> Vec<usize> {
     let mut path = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
@@ -650,6 +706,8 @@ fn semantic_scope_path_at(tokens: &[Token], line: i32, col: i32) -> Vec<usize> {
     }
     path
 }
+
+
 
 fn semantic_scope_path_for_symbol(tokens: &[Token], symbol: &SymbolEntry) -> Vec<usize> {
     let direct = semantic_scope_path_at(tokens, symbol.line, symbol.col);
@@ -708,6 +766,8 @@ fn semantic_scope_path_for_symbol(tokens: &[Token], symbol: &SymbolEntry) -> Vec
     direct
 }
 
+
+
 fn local_reference_positions(
     tokens: &[Token],
     symbols: &[SymbolEntry],
@@ -748,14 +808,22 @@ fn local_reference_positions(
     positions
 }
 
+
+
 // Modifier bits correspond to indices in SEMANTIC_MODIFIERS.
 const MOD_DECLARATION: u32 = 1 << 0; // DECLARATION
+
+
 const MOD_STATIC: u32 = 1 << 3; // STATIC
+
+
 
 /// Index of a token type within SEMANTIC_TYPES.
 fn type_index(ty: SemanticTokenType) -> u32 {
     SEMANTIC_TYPES.iter().position(|t| *t == ty).unwrap_or(0) as u32
 }
+
+
 
 fn is_capitalized(s: &str) -> bool {
     s.chars()
@@ -763,6 +831,8 @@ fn is_capitalized(s: &str) -> bool {
         .map(|c| c.is_ascii_uppercase())
         .unwrap_or(false)
 }
+
+
 
 /// Extract interpolation brace offsets from a format-string value. Respects
 /// `{{`/`}}` escapes and returns byte offsets relative to the start of `value`.
@@ -869,6 +939,8 @@ fn string_literal_segments(value: &str, skip_braces: bool) -> Vec<(usize, usize)
     segs
 }
 
+
+
 /// Append one delta-encoded semantic token, maintaining the running prev
 /// line/col bookkeeping for the relative encoding.
 #[allow(clippy::too_many_arguments)]
@@ -898,6 +970,8 @@ fn push_sem(
     *prev_line = line;
     *prev_start = start;
 }
+
+
 
 /// Classify an identifier token's semantic type + modifiers based on the
 /// symbol index and surrounding context.
@@ -961,6 +1035,8 @@ fn classify_ident(
     // 6. Everything else is a variable reference.
     (type_index(SemanticTokenType::VARIABLE), 0)
 }
+
+
 
 /// Build delta-encoded semantic tokens from the lexer token stream.
 fn build_semantic_tokens(tokens: &[Token], symbols: &[SymbolEntry]) -> Vec<SemanticToken> {
@@ -1149,6 +1225,8 @@ fn build_semantic_tokens(tokens: &[Token], symbols: &[SymbolEntry]) -> Vec<Seman
     out
 }
 
+
+
 // ==================== Symbol Index Builder ====================
 
 /// Extract documentation comments from the source text above a given line.
@@ -1309,6 +1387,8 @@ fn extract_doc_comment(source: &str, symbol_line_1based: i32) -> Option<String> 
     }
 }
 
+
+
 /// Build a symbol index by scanning the token stream.
 /// `source` is the original source text, used to extract doc comments.
 /// Scan backwards from the declaration keyword at `decl_idx` for a `#[<attr>]`
@@ -1378,6 +1458,8 @@ fn find_deprecated_before(tokens: &[Token], decl_idx: usize) -> Option<String> {
     }
     None
 }
+
+
 
 fn trim_quotes(s: &str) -> String {
     s.trim_matches('"').to_string()
@@ -1688,6 +1770,8 @@ fn build_symbol_index(tokens: &[Token], source: &str) -> Vec<SymbolEntry> {
     symbols
 }
 
+
+
 fn scan_enum_variants(
     tokens: &[Token],
     enum_idx: usize,
@@ -1749,6 +1833,8 @@ fn scan_enum_variants(
     }
 }
 
+
+
 fn is_caps_ident(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
@@ -1756,6 +1842,8 @@ fn is_caps_ident(s: &str) -> bool {
         _ => false,
     }
 }
+
+
 
 fn scan_extern_block(tokens: &[Token], extern_idx: usize, symbols: &mut Vec<SymbolEntry>) {
     // Skip `extern "C"` (or `extern "name"`)
@@ -1804,6 +1892,8 @@ fn scan_extern_block(tokens: &[Token], extern_idx: usize, symbols: &mut Vec<Symb
         j += 1;
     }
 }
+
+
 
 /// Find the return type annotation after `func name(...): Type`.
 fn find_return_type(tokens: &[Token], func_idx: usize) -> Option<String> {
@@ -1863,6 +1953,8 @@ fn find_return_type(tokens: &[Token], func_idx: usize) -> Option<String> {
     None
 }
 
+
+
 fn find_type_alias_rhs(tokens: &[Token], type_idx: usize) -> Option<String> {
     // type Name = RHS ;
     let mut j = type_idx + 2; // skip `type` and name
@@ -1891,6 +1983,8 @@ fn find_type_alias_rhs(tokens: &[Token], type_idx: usize) -> Option<String> {
     }
     None
 }
+
+
 
 fn find_var_type(tokens: &[Token], var_idx: usize) -> Option<String> {
     if let Some(name_tok) = tokens.get(var_idx + 1)
@@ -1923,6 +2017,8 @@ fn find_var_type(tokens: &[Token], var_idx: usize) -> Option<String> {
     }
     None
 }
+
+
 
 fn extract_parameters(tokens: &[Token], func_idx: usize, symbols: &mut Vec<SymbolEntry>) {
     let mut j = func_idx + 1;
@@ -1989,6 +2085,8 @@ fn extract_parameters(tokens: &[Token], func_idx: usize, symbols: &mut Vec<Symbo
         j += 1;
     }
 }
+
+
 
 /// Parse the signatures of all callables declared in a token stream.
 /// Returns a map keyed by function name. Handles `func name(...): Ret` and
@@ -2179,6 +2277,8 @@ fn collect_signatures(
     sigs
 }
 
+
+
 /// If the cursor lies inside a call argument list, return the called
 /// function's name (the identifier immediately before the enclosing `(`) and
 /// the 0-based active parameter index (count of top-level commas so far).
@@ -2293,6 +2393,8 @@ fn count_top_commas(
     count
 }
 
+
+
 fn parameter_documentation(documentation: Option<&str>, parameter: &str) -> Option<String> {
     let documentation = documentation?;
     for line in documentation.lines() {
@@ -2316,6 +2418,8 @@ fn parameter_documentation(documentation: Option<&str>, parameter: &str) -> Opti
     }
     None
 }
+
+
 
 /// Build signature help with a complete declaration and parameter-specific
 /// active ranges and documentation.
@@ -2370,6 +2474,8 @@ fn signature_help_for(sig: &FuncSignature, active_param: u32) -> SignatureHelp {
         active_parameter,
     }
 }
+
+
 
 fn hover_declaration(
     symbol: &SymbolEntry,
@@ -2432,6 +2538,8 @@ fn hover_declaration(
     }
 }
 
+
+
 fn hover_type_info(
     symbol: &SymbolEntry,
     state: &DocState,
@@ -2480,6 +2588,8 @@ fn hover_type_info(
     infer_expr_type(&state.tokens, expression_idx, state, lsp, uri)
 }
 
+
+
 /// Hover text for a symbol declared in the document itself.
 fn render_symbol_hover(
     symbol: &SymbolEntry,
@@ -2509,6 +2619,8 @@ fn render_symbol_hover(
         symbol.deprecated_msg.as_deref(),
     )
 }
+
+
 
 fn imported_hover_declaration(
     kind: &str,
@@ -2560,6 +2672,8 @@ fn imported_hover_declaration(
     }
 }
 
+
+
 fn render_hover_markdown(
     kind: &str,
     declaration: &str,
@@ -2608,6 +2722,8 @@ fn render_hover_markdown(
     sections.join("\n\n")
 }
 
+
+
 /// Compute folding ranges from matching `{`/`}` pairs (multi-line only).
 fn mk_inlay_hint(
     position: Position,
@@ -2625,6 +2741,8 @@ fn mk_inlay_hint(
         data: None,
     }
 }
+
+
 
 fn brace_folding_ranges(tokens: &[Token]) -> Vec<FoldingRange> {
     let mut ranges = Vec::new();
@@ -2655,6 +2773,8 @@ fn brace_folding_ranges(tokens: &[Token]) -> Vec<FoldingRange> {
     }
     ranges
 }
+
+
 
 /// Best-effort inference of a simple expression's type, starting at
 /// `start_idx` of `tokens`. Returns a string type or `None`.
@@ -2777,6 +2897,8 @@ fn infer_expr_type(
     None
 }
 
+
+
 /// Whether the `(` following the identifier at `ident_idx` is a *declaration*
 /// parameter list rather than a call. This distinguishes `func add(a: int)`
 /// (a declaration — no call argument hints) from `add(x, 1)` (a real call).
@@ -2788,6 +2910,8 @@ fn is_declaration_call_paren(tokens: &[Token], ident_idx: usize) -> bool {
         ident_idx >= 2 && tokens.get(ident_idx - 2).map(|x| x.value.as_str()) == Some("func");
     matches!(prev1, Some("func") | Some("static") | Some("operator")) || prev2
 }
+
+
 
 /// Build per-argument inlay hints ("name:") for a call at `ident_idx`.
 /// Returns hints placed just before each top-level argument.
@@ -2852,12 +2976,16 @@ fn argument_position_hints(
     hints
 }
 
+
+
 fn is_punctuation(v: &str) -> bool {
     matches!(
         v,
         "(" | ")" | "[" | "]" | "," | ":" | "::" | "." | ";" | "{" | "}"
     )
 }
+
+
 
 /// True when the source position (`line` 0-based, `col` 0-based) lies inside a
 /// comment: a line comment (`//`, `///`) or a block comment (`/* ... */`).
@@ -2955,6 +3083,8 @@ fn source_in_comment(source: &str, line: usize, col: usize) -> bool {
     false
 }
 
+
+
 /// Insert an `import <module>;` (or `from <module> import <name>;`) statement
 /// at the top of the file if not already present.
 fn build_import_action(uri: &url::Url, module: &str, state: &DocState) -> CodeAction {
@@ -2987,6 +3117,8 @@ fn build_import_action(uri: &url::Url, module: &str, state: &DocState) -> CodeAc
     }
 }
 
+
+
 fn build_import_from_action(
     uri: &url::Url,
     module: &str,
@@ -3015,12 +3147,16 @@ fn build_import_from_action(
     }
 }
 
+
+
 fn insert_import_position(source: &str) -> Position {
     // Insert at line 0; safe for typical .gbl files (assuming no shebang line
     // that must stay first). Could be refined to skip leading doc comments.
     let _ = source;
     Position::new(0, 0)
 }
+
+
 
 // ==================== Lib Paths ====================
 
@@ -3154,6 +3290,8 @@ fn resolve_module_file(
     None
 }
 
+
+
 // ==================== Analysis ====================
 
 fn lex_source(source: &str) -> Vec<Token> {
@@ -3168,6 +3306,8 @@ fn lex_source(source: &str) -> Vec<Token> {
     }
     tokens
 }
+
+
 
 fn analyze_document(uri: &str, source: &str, workspace_roots: &[PathBuf]) -> DocState {
     let file_path = uri_to_path(uri);
@@ -3213,12 +3353,16 @@ fn analyze_document(uri: &str, source: &str, workspace_roots: &[PathBuf]) -> Doc
     }
 }
 
+
+
 #[derive(Clone)]
 struct OpenDocument {
     source: String,
     version: i32,
     revision: u64,
 }
+
+
 
 fn position_to_offset(source: &str, position: Position) -> Option<usize> {
     let mut line_start = 0;
@@ -3248,6 +3392,8 @@ fn position_to_offset(source: &str, position: Position) -> Option<usize> {
     (units == target_units).then_some(line_start + line.len())
 }
 
+
+
 fn apply_content_changes(
     source: &str,
     changes: &[TextDocumentContentChangeEvent],
@@ -3270,6 +3416,8 @@ fn apply_content_changes(
     Ok(updated)
 }
 
+
+
 fn uri_to_path(uri: &str) -> String {
     url::Url::parse(uri)
         .ok()
@@ -3278,6 +3426,8 @@ fn uri_to_path(uri: &str) -> String {
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| uri.strip_prefix("file://").unwrap_or(uri).to_string())
 }
+
+
 
 /// Convert a filesystem path back into a `file://` URI (the inverse of
 /// `uri_to_path`). Used to point cross-file `gotoDefinition`/hover results at
@@ -3288,12 +3438,16 @@ fn path_to_uri(path: &str) -> url::Url {
         .unwrap_or_else(|_| url::Url::parse("file:///").unwrap())
 }
 
+
+
 fn token_to_range(token: &Token) -> Range {
     let line = (token.line as u32).saturating_sub(1);
     let start_col = token.col as u32;
     let end_col = start_col + token.value.len() as u32;
     Range::new(Position::new(line, start_col), Position::new(line, end_col))
 }
+
+
 
 /// Expand an error position (1-based line, 0-based col) to a range that covers
 /// the identifier or the nearest token on that line. Falls back to col..col+1.
@@ -3346,6 +3500,8 @@ fn error_range(source: &str, tokens: &[Token], line: i32, col: i32) -> Range {
     )
 }
 
+
+
 fn error_to_diagnostic(
     source: &str,
     tokens: &[Token],
@@ -3370,6 +3526,8 @@ fn error_to_diagnostic(
         None,
     )
 }
+
+
 
 // ==================== Snippet Completions ====================
 
@@ -3452,6 +3610,8 @@ fn keyword_snippets() -> Vec<CompletionItem> {
     ]
 }
 
+
+
 // ==================== LSP Backend ====================
 
 struct GobolLsp {
@@ -3460,6 +3620,8 @@ struct GobolLsp {
     open_documents: Arc<RwLock<HashMap<String, OpenDocument>>>,
     workspace_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
 }
+
+
 
 #[tower_lsp::async_trait]
 impl LanguageServer for GobolLsp {
@@ -4385,6 +4547,8 @@ impl LanguageServer for GobolLsp {
     }
 }
 
+
+
 // ==================== GobolLsp ====================
 
 /// Custom `gobol/highlights` request: given a document position, return the
@@ -4396,6 +4560,8 @@ struct CrossFileHighlightRequest {
     text_document: TextDocumentIdentifier,
     position: Position,
 }
+
+
 
 #[derive(serde::Serialize)]
 struct CrossFileHighlightForFile {
@@ -5316,6 +5482,8 @@ async fn publish_analysis(
     }
 }
 
+
+
 // ==================== Main ====================
 
 fn main() {
@@ -5334,6 +5502,8 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(Server::new(stdin, stdout, socket).serve(service));
 }
+
+
 
 #[cfg(test)]
 mod tests {

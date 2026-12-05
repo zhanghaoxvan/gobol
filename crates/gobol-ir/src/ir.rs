@@ -1,8 +1,18 @@
+
+
 // ir.rs
 use crate::ast::*;
+
+
 use crate::environment::DataType;
+
+
 use serde::{Deserialize, Serialize};
+
+
 use std::collections::{HashMap, HashSet};
+
+
 
 // ==================== IR 数据结构 ====================
 
@@ -17,10 +27,13 @@ pub struct GobolIR {
     pub globals: Vec<(String, DataType, Option<IRExpr>)>,
 }
 
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRFunction {
     pub name: String,
     pub generic_params: Vec<String>,
+    pub generic_bounds: Vec<(String, Vec<String>)>,
     pub params: Vec<IRParam>,
     pub return_type: DataType,
     pub body: Option<IRBlock>,
@@ -34,11 +47,15 @@ pub struct IRFunction {
     pub is_variadic: bool,
 }
 
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRParam {
     pub name: String,
     pub ty: DataType,
 }
+
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRStruct {
@@ -49,24 +66,33 @@ pub struct IRStruct {
     pub attributes: Vec<Attribute>,
 }
 
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRField {
     pub name: String,
     pub ty: DataType,
 }
 
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRImpl {
     pub struct_name: String,
+    pub trait_name: Option<String>,
     pub generic_params: Vec<String>,
     pub methods: Vec<IRFunction>,
     pub attributes: Vec<Attribute>,
 }
 
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRBlock {
     pub statements: Vec<IRStmt>,
 }
+
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IRStmt {
@@ -110,6 +136,8 @@ pub enum IRStmt {
         body: IRBlock,
     },
 }
+
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IRExpr {
@@ -171,6 +199,8 @@ pub enum IRExpr {
     None,
 }
 
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LitValue {
     Int(i64),
@@ -180,6 +210,8 @@ pub enum LitValue {
     Str(String),
     None,
 }
+
+
 
 // ==================== IR 构建器 ====================
 
@@ -229,6 +261,8 @@ pub struct IRBuilder {
     globals: Vec<(String, DataType, Option<IRExpr>)>,
     target: String,
 }
+
+
 
 impl IRBuilder {
     pub fn new() -> Self {
@@ -348,6 +382,7 @@ impl IRBuilder {
                     self.ir.functions.push(IRFunction {
                         name: name.clone(),
                         generic_params: Vec::new(),
+                        generic_bounds: Vec::new(),
                         params,
                         return_type,
                         body: None,
@@ -1463,6 +1498,31 @@ impl IRBuilder {
                             return f.return_type.clone();
                         }
                     }
+                    let (receiver_base, receiver_args) =
+                        parse_generic_type_name(sname).unwrap_or((sname.clone(), Vec::new()));
+                    for implementation in &self.ir.impls {
+                        let implementation_base = implementation
+                            .struct_name
+                            .split('<')
+                            .next()
+                            .unwrap_or(&implementation.struct_name);
+                        if implementation_base != receiver_base {
+                            continue;
+                        }
+                        let bindings = implementation
+                            .generic_params
+                            .iter()
+                            .cloned()
+                            .zip(receiver_args.iter().cloned())
+                            .collect::<HashMap<_, _>>();
+                        if let Some(function) = implementation
+                            .methods
+                            .iter()
+                            .find(|function| function.name.ends_with(&format!("::{}", method)))
+                        {
+                            return substitute_ir_data_type(&function.return_type, &bindings);
+                        }
+                    }
                 }
                 DataType::Int
             }
@@ -1670,6 +1730,7 @@ impl IRBuilder {
             // within the body, but the function itself is not marked generic
             // so the monomorphizer keeps it as-is and call sites resolve.
             generic_params: Vec::new(),
+            generic_bounds: Vec::new(),
             params: params.clone(),
             return_type: return_type.clone(),
             body: None,
@@ -1700,11 +1761,15 @@ impl IRBuilder {
     }
 }
 
+
+
 impl Default for IRBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
+
+
 
 // ==================== AstVisitor 实现 ====================
 
@@ -1836,6 +1901,7 @@ impl AstVisitor for IRBuilder {
             let ir_func = IRFunction {
                 name: ctor_name.clone(),
                 generic_params: generic_params.clone(),
+                generic_bounds: Vec::new(),
                 params,
                 return_type: DataType::Struct(name.clone()),
                 body: Some(IRBlock {
@@ -1859,6 +1925,7 @@ impl AstVisitor for IRBuilder {
 
         let ir_impl = IRImpl {
             struct_name: name.clone(),
+            trait_name: None,
             generic_params,
             methods,
             attributes: Vec::new(),
@@ -1948,6 +2015,7 @@ impl AstVisitor for IRBuilder {
 
         let ir_impl = IRImpl {
             struct_name,
+            trait_name: node.get_trait_name().map(str::to_string),
             generic_params,
             methods,
             attributes: Vec::new(),
@@ -2031,6 +2099,7 @@ impl AstVisitor for IRBuilder {
         self.current_ir_function = Some(IRFunction {
             name: full_name.clone(),
             generic_params: generic_params.clone(),
+            generic_bounds: node.get_generic_bounds().to_vec(),
             params: params.clone(),
             return_type: return_type.clone(),
             body: None,
@@ -2983,42 +3052,29 @@ impl AstVisitor for IRBuilder {
     }
 
     fn visit_try_operator(&mut self, node: &TryOperator) {
-        // Desugar `expr?` into:
-        //   let __tmpN = expr;
-        //   if __tmpN.is_err() { return __tmpN; }
-        //   __tmpN.take()
-        //
-        // The IR builder generates statements in current_block and pushes
-        // the result expression onto the stack, matching the pattern used
-        // by visit_match_expression.
-
         if let Some(inner) = node.get_inner() {
             inner.accept(self);
             let inner_expr = self.pop_expr();
+            let inner_type = self.infer_expr_type(&inner_expr);
 
-            // Generate a unique temp variable name
             let tmp_name = format!("__try_tmp_{}", self.tmp_counter);
             self.tmp_counter += 1;
 
-            // Declare the temp variable
             self.current_block.push(IRStmt::Declaration {
                 name: tmp_name.clone(),
-                ty: DataType::Unknown,
+                ty: inner_type.clone(),
                 init: Some(inner_expr),
             });
+            self.var_types.insert(tmp_name.clone(), inner_type);
 
-            // Build condition: __tmp.is_err()
-            // Access the _tag field (offset 0) and compare with 1.
-            let cond = IRExpr::Binary {
-                op: "==".to_string(),
-                left: Box::new(IRExpr::MemberAccess {
-                    object: Box::new(IRExpr::Variable(tmp_name.clone())),
-                    member: "_tag".to_string(),
-                }),
-                right: Box::new(IRExpr::Literal(LitValue::Int(1))),
+            let tmp = IRExpr::Variable(tmp_name.clone());
+            let cond = IRExpr::MethodCall {
+                object: Box::new(tmp.clone()),
+                method: "is_residual".to_string(),
+                args: Vec::new(),
+                generic_args: Vec::new(),
             };
 
-            // then-block: return __tmp (the whole Result, as Err)
             let mut then_block = IRBlock {
                 statements: Vec::new(),
             };
@@ -3026,17 +3082,15 @@ impl AstVisitor for IRBuilder {
                 .statements
                 .push(IRStmt::Return(Some(IRExpr::Variable(tmp_name.clone()))));
 
-            // Push the if statement
             self.current_block.push(IRStmt::If {
                 cond,
                 then_block,
                 else_block: None,
             });
 
-            // Result: __tmp.take() → method call on temp variable
             self.push_expr(IRExpr::MethodCall {
-                object: Box::new(IRExpr::Variable(tmp_name)),
-                method: "take".to_string(),
+                object: Box::new(tmp),
+                method: "into_output".to_string(),
                 args: Vec::new(),
                 generic_args: Vec::new(),
             });
@@ -3196,6 +3250,8 @@ impl AstVisitor for IRBuilder {
     fn visit_export_statement(&mut self, _node: &ExportStatement) {}
 }
 
+
+
 // ==================== 自由变量收集器（Lambda 捕获分析） ====================
 
 /// Walk a block and collect free variable names (identifiers not bound by
@@ -3213,6 +3269,8 @@ fn collect_free_vars_from_block(
         collect_free_vars_from_stmt(stmt.as_ref(), &mut local_bound, free);
     }
 }
+
+
 
 fn collect_free_vars_from_stmt(
     stmt: &dyn Statement,
@@ -3282,6 +3340,8 @@ fn collect_free_vars_from_stmt(
         collect_free_vars_from_expr(m.as_expression(), bound, free);
     }
 }
+
+
 
 fn collect_free_vars_from_expr(
     expr: &dyn Expression,
@@ -3416,12 +3476,16 @@ fn collect_free_vars_from_expr(
     // Literals (Number, String, Boolean, Null), PathAccess: no variable refs.
 }
 
+
+
 // ==================== Attribute decorators ====================
 
 /// The attribute marking a function as an attribute handler: applying
 /// `#[handler_name(args)]` to a function wraps every call of it in
 /// `handler_name(args, &original, ...call_args)`.
 const ATTR_HANDLER_MARKER: &str = "attr";
+
+
 
 /// Snapshot of a `#[attr]`-declared handler: the parameter types it expects
 /// and its return type.
@@ -3430,12 +3494,16 @@ struct HandlerInfo {
     return_type: DataType,
 }
 
+
+
 /// One applied decorator attribute: its handler name and the argument
 /// values written inside `#[...]` (in source order).
 struct AppliedAttr {
     name: String,
     arg_values: Vec<String>,
 }
+
+
 
 /// The attribute-argument values of an applied attribute, in source order:
 /// positional values first (the primary value among them), then named
@@ -3445,6 +3513,8 @@ fn attr_arg_values(attr: &Attribute) -> Vec<String> {
     args.extend(attr.named.iter().map(|(_, value)| value.clone()));
     args
 }
+
+
 
 /// One attribute argument as an IR expression, typed by the handler
 /// parameter that will receive it.
@@ -3480,6 +3550,8 @@ fn attr_arg_expr(
         )),
     }
 }
+
+
 
 /// Apply runtime decorators declared with `#[attr]`.
 ///
@@ -3622,6 +3694,7 @@ pub fn apply_attribute_decorators(ir: &mut GobolIR) -> Result<(), String> {
             synthesized.push(IRFunction {
                 name: wrapper_name.clone(),
                 generic_params: Vec::new(),
+                generic_bounds: Vec::new(),
                 params: func.params.clone(),
                 return_type: func.return_type.clone(),
                 body: Some(IRBlock {
@@ -3646,6 +3719,8 @@ pub fn apply_attribute_decorators(ir: &mut GobolIR) -> Result<(), String> {
     }
     Ok(())
 }
+
+
 
 // ==================== 单态化器（Monomorphizer） ====================
 
@@ -3680,7 +3755,11 @@ pub struct Monomorphizer {
     generic_methods: HashMap<String, GenericMethodTemplate>,
     struct_templates: HashMap<String, IRStruct>,
     specialized_structs: Vec<IRStruct>,
+    implemented_traits: Vec<(String, String)>,
+    errors: Vec<String>,
 }
+
+
 
 #[derive(Clone)]
 struct GenericMethodTemplate {
@@ -3689,9 +3768,13 @@ struct GenericMethodTemplate {
     method_params: Vec<String>,
 }
 
+
+
 /// 单态化递归展开的最大嵌套深度。超过该深度的泛型调用不再展开，改为保留
 /// 原模板兜底，从而在“类型参数空间无界”时能可靠终止。
 const MAX_INSTANCE_DEPTH: usize = 64;
+
+
 
 impl Monomorphizer {
     pub fn new() -> Self {
@@ -3705,12 +3788,25 @@ impl Monomorphizer {
             generic_methods: HashMap::new(),
             struct_templates: HashMap::new(),
             specialized_structs: Vec::new(),
+            implemented_traits: Vec::new(),
+            errors: Vec::new(),
         }
     }
 
     /// 对 IR 进行单态化，展开所有泛型函数。
-    pub fn monomorphize(&mut self, ir: &GobolIR) -> GobolIR {
+    pub fn monomorphize(&mut self, ir: &GobolIR) -> Result<GobolIR, Vec<String>> {
         let mut result = ir.clone();
+        self.errors.clear();
+        self.implemented_traits = ir
+            .impls
+            .iter()
+            .filter_map(|implementation| {
+                implementation
+                    .trait_name
+                    .as_ref()
+                    .map(|trait_name| (implementation.struct_name.clone(), trait_name.clone()))
+            })
+            .collect();
 
         // 收集需要单态化的泛型模板（按名字索引），以及所有函数的返回类型
         //（供调用点实参推断使用）。泛型模板必须是顶层、带函数体。
@@ -3801,6 +3897,7 @@ impl Monomorphizer {
             let mut f = f.clone();
             if !f.generic_params.is_empty() {
                 f.generic_params.clear();
+                f.generic_bounds.clear();
             }
             if let Some(body) = &mut f.body {
                 self.var_types.clear();
@@ -3842,7 +3939,11 @@ impl Monomorphizer {
             .structs
             .extend(std::mem::take(&mut self.specialized_structs));
         result.functions = out;
-        result
+        if self.errors.is_empty() {
+            Ok(result)
+        } else {
+            Err(std::mem::take(&mut self.errors))
+        }
     }
 
     // ==================== 调用点改写 ====================
@@ -4176,6 +4277,10 @@ impl Monomorphizer {
         else {
             return;
         };
+        if let Err(message) = self.validate_generic_bounds(&method_template, &method_args) {
+            self.errors.push(message);
+            return;
+        }
         let mut type_args = struct_args.clone();
         type_args.extend(method_args.iter().cloned());
         let instance_key = (template_key.clone(), type_args.clone());
@@ -4237,6 +4342,7 @@ impl Monomorphizer {
         instance.name = instance_name.clone();
         instance.struct_name = Some(specialized_owner.clone());
         instance.generic_params.clear();
+        instance.generic_bounds.clear();
         for parameter in &mut instance.params {
             parameter.ty = if parameter.name == "self" {
                 DataType::Struct(specialized_owner.clone())
@@ -4336,6 +4442,66 @@ impl Monomorphizer {
         }
     }
 
+    fn validate_generic_bounds(
+        &self,
+        template: &IRFunction,
+        type_args: &[DataType],
+    ) -> Result<(), String> {
+        for (type_param, trait_bounds) in &template.generic_bounds {
+            let Some(index) = template
+                .generic_params
+                .iter()
+                .position(|parameter| parameter == type_param)
+            else {
+                continue;
+            };
+            let Some(actual_type) = type_args.get(index) else {
+                continue;
+            };
+            if matches!(actual_type, DataType::Unknown) {
+                continue;
+            }
+            let actual_name = match actual_type {
+                DataType::Struct(name) => name.split('<').next().unwrap_or(name).to_string(),
+                _ => actual_type.to_string(),
+            };
+
+            for trait_bound in trait_bounds {
+                let expected_trait = trait_bound
+                    .split('<')
+                    .next()
+                    .unwrap_or(trait_bound)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(trait_bound);
+                let implemented = self.implemented_traits.iter().any(
+                    |(implementation_type, implementation_trait)| {
+                        let implementation_base = implementation_type
+                            .split('<')
+                            .next()
+                            .unwrap_or(implementation_type);
+                        let implementation_trait = implementation_trait
+                            .split('<')
+                            .next()
+                            .unwrap_or(implementation_trait)
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(implementation_trait);
+                        implementation_base == actual_name.as_str()
+                            && implementation_trait == expected_trait
+                    },
+                );
+                if !implemented {
+                    return Err(format!(
+                        "Type '{}' does not implement trait '{}' required by '{}'",
+                        actual_type, trait_bound, template.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 为泛型模板在某一组具体类型下的调用求实例；若已存在则直接返回其实例名。
     /// 生成实例时会对函数整体替换类型，并改写其实例体内对其它泛型的调用。
     /// 返回 None 表示展开到达递归深度上限，调用方应保留原调用并兜底保留模板。
@@ -4350,6 +4516,10 @@ impl Monomorphizer {
         let key = (name.to_string(), type_args.to_vec());
         if let Some(existing) = self.instances.get(&key) {
             return Some(existing.clone());
+        }
+        if let Err(message) = self.validate_generic_bounds(template, type_args) {
+            self.errors.push(message);
+            return None;
         }
         // 递归深度保险丝：防止类型参数空间无界的泛型（如 `T -> T[] -> T[][]`
         // -> ...）无限生成实例。超限时不再继续展开,交由调用方兜底。
@@ -4386,6 +4556,7 @@ impl Monomorphizer {
         let mut instance = template.clone();
         instance.name = instance_name.clone();
         instance.generic_params.clear();
+        instance.generic_bounds.clear();
 
         // 建立类型映射：泛型形参 -> 具体类型。
         let mut type_map = HashMap::new();
@@ -4841,11 +5012,15 @@ impl Monomorphizer {
     }
 }
 
+
+
 impl Default for Monomorphizer {
     fn default() -> Self {
         Self::new()
     }
 }
+
+
 
 fn parse_generic_type_name(name: &str) -> Option<(String, Vec<DataType>)> {
     let open = name.find('<')?;
@@ -4877,6 +5052,8 @@ fn parse_generic_type_name(name: &str) -> Option<(String, Vec<DataType>)> {
     ))
 }
 
+
+
 fn parse_data_type_name(name: &str) -> DataType {
     let name = name.trim();
     if let Some(inner) = name.strip_suffix("[]") {
@@ -4902,6 +5079,57 @@ fn parse_data_type_name(name: &str) -> DataType {
     }
 }
 
+fn substitute_ir_data_type(data_type: &DataType, bindings: &HashMap<String, DataType>) -> DataType {
+    match data_type {
+        DataType::Struct(name) => {
+            if let Some(replacement) = bindings.get(name) {
+                return replacement.clone();
+            }
+            if let Some((base, arguments)) = parse_generic_type_name(name) {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| substitute_ir_data_type(argument, bindings))
+                    .map(|argument| argument.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return DataType::Struct(format!("{}<{}>", base, arguments));
+            }
+            data_type.clone()
+        }
+        DataType::Nullable(inner) => {
+            DataType::Nullable(Box::new(substitute_ir_data_type(inner, bindings)))
+        }
+        DataType::Array(inner) => {
+            DataType::Array(Box::new(substitute_ir_data_type(inner, bindings)))
+        }
+        DataType::Reference(inner) => {
+            DataType::Reference(Box::new(substitute_ir_data_type(inner, bindings)))
+        }
+        DataType::Pointer(inner) => {
+            DataType::Pointer(Box::new(substitute_ir_data_type(inner, bindings)))
+        }
+        DataType::Tuple(elements) => DataType::Tuple(
+            elements
+                .iter()
+                .map(|element| substitute_ir_data_type(element, bindings))
+                .collect(),
+        ),
+        DataType::Function {
+            parameters,
+            return_type,
+        } => DataType::Function {
+            parameters: parameters
+                .iter()
+                .map(|parameter| substitute_ir_data_type(parameter, bindings))
+                .collect(),
+            return_type: Box::new(substitute_ir_data_type(return_type, bindings)),
+        },
+        _ => data_type.clone(),
+    }
+}
+
+
+
 /// 把 DataType 折叠成一个用于实例命名的、仅含字母数字与下划线的短标识。
 fn sanitize_type_name(dt: &DataType) -> String {
     let s = dt.to_string();
@@ -4920,6 +5148,8 @@ fn sanitize_type_name(dt: &DataType) -> String {
     }
 }
 
+
+
 #[cfg(test)]
 mod decorator_tests {
     use super::*;
@@ -4928,6 +5158,7 @@ mod decorator_tests {
         IRFunction {
             name: name.to_string(),
             generic_params: Vec::new(),
+            generic_bounds: Vec::new(),
             params: params
                 .iter()
                 .enumerate()
@@ -5116,6 +5347,7 @@ mod decorator_tests {
         let traced = IRFunction {
             name: "traced".to_string(),
             generic_params: Vec::new(),
+            generic_bounds: Vec::new(),
             params: vec![
                 IRParam {
                     name: "tag".to_string(),
@@ -5181,5 +5413,149 @@ mod decorator_tests {
 
         let err = apply_attribute_decorators(&mut ir).expect_err("main must reject decoration");
         assert!(err.contains("entry point"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn try_operator_calls_the_protocol_without_inspecting_enum_layout() {
+        let protocol_method = |name: &str, return_type: DataType| IRFunction {
+            name: format!("Result<T, E>::{}", name),
+            generic_params: vec!["T".to_string(), "E".to_string()],
+            generic_bounds: Vec::new(),
+            params: vec![IRParam {
+                name: "self".to_string(),
+                ty: DataType::Struct("Result<T, E>".to_string()),
+            }],
+            return_type,
+            body: Some(IRBlock {
+                statements: Vec::new(),
+            }),
+            is_main: false,
+            is_method: true,
+            struct_name: Some("Result<T, E>".to_string()),
+            attributes: Vec::new(),
+            is_variadic: false,
+        };
+        let mut builder = IRBuilder::new();
+        builder.var_types.insert(
+            "result".to_string(),
+            DataType::Struct("Result<float, str>".to_string()),
+        );
+        builder.ir.impls.push(IRImpl {
+            struct_name: "Result<T, E>".to_string(),
+            trait_name: Some("Try<T, E>".to_string()),
+            generic_params: vec!["T".to_string(), "E".to_string()],
+            methods: vec![
+                protocol_method("is_residual", DataType::Bool),
+                protocol_method("into_output", DataType::Struct("T".to_string())),
+            ],
+            attributes: Vec::new(),
+        });
+
+        TryOperator::new(Some(Box::new(Identifier::new("result")))).accept(&mut builder);
+
+        assert!(matches!(
+            &builder.current_block[0],
+            IRStmt::Declaration {
+                ty: DataType::Struct(name),
+                ..
+            } if name == "Result<float, str>"
+        ));
+        match &builder.current_block[1] {
+            IRStmt::If {
+                cond: IRExpr::MethodCall { method, .. },
+                then_block,
+                ..
+            } => {
+                assert_eq!(method, "is_residual");
+                assert!(matches!(
+                    then_block.statements.as_slice(),
+                    [IRStmt::Return(Some(IRExpr::Variable(_)))]
+                ));
+            }
+            other => panic!("expected protocol branch, got {:?}", other),
+        }
+        let output = builder.expr_stack.last().expect("try output expression");
+        assert!(matches!(
+            output,
+            IRExpr::MethodCall { method, .. } if method == "into_output"
+        ));
+        assert_eq!(builder.infer_expr_type(output), DataType::Float);
+        assert!(!format!("{:?}", builder.current_block).contains("_tag"));
+    }
+
+    fn bounded_function() -> IRFunction {
+        IRFunction {
+            name: "require_measure".to_string(),
+            generic_params: vec!["T".to_string()],
+            generic_bounds: vec![("T".to_string(), vec!["Measure".to_string()])],
+            params: vec![IRParam {
+                name: "value".to_string(),
+                ty: DataType::Struct("T".to_string()),
+            }],
+            return_type: DataType::Struct("T".to_string()),
+            body: Some(IRBlock {
+                statements: vec![IRStmt::Return(Some(IRExpr::Variable("value".to_string())))],
+            }),
+            is_main: false,
+            is_method: false,
+            struct_name: None,
+            attributes: Vec::new(),
+            is_variadic: false,
+        }
+    }
+
+    fn bound_call_program(with_impl: bool) -> GobolIR {
+        let mut functions = vec![bounded_function(), make_func("main", &[], DataType::Int)];
+        functions[1].is_main = true;
+        if let Some(body) = &mut functions[1].body {
+            body.statements = vec![IRStmt::Return(Some(IRExpr::Call {
+                func: "require_measure".to_string(),
+                args: vec![IRExpr::StructLiteral {
+                    name: "Item".to_string(),
+                    fields: Vec::new(),
+                }],
+                generic_args: Vec::new(),
+            }))];
+        }
+        GobolIR {
+            functions,
+            structs: Vec::new(),
+            impls: if with_impl {
+                vec![IRImpl {
+                    struct_name: "Item".to_string(),
+                    trait_name: Some("Measure".to_string()),
+                    generic_params: Vec::new(),
+                    methods: Vec::new(),
+                    attributes: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            },
+            main_function: Some("main".to_string()),
+            globals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn monomorphizer_checks_bounds_and_emits_concrete_instances() {
+        let mut monomorphizer = Monomorphizer::new();
+        let concrete = monomorphizer
+            .monomorphize(&bound_call_program(true))
+            .expect("implemented trait bound should pass");
+        assert!(concrete.functions.iter().any(|function| {
+            function.name == "require_measure__Item"
+                && function.generic_params.is_empty()
+                && function.return_type == DataType::Struct("Item".to_string())
+        }));
+
+        let mut monomorphizer = Monomorphizer::new();
+        let errors = monomorphizer
+            .monomorphize(&bound_call_program(false))
+            .expect_err("missing trait implementation must fail");
+        assert!(
+            errors
+                .iter()
+                .any(|error| { error.contains("Type 'Item' does not implement trait 'Measure'") })
+        );
     }
 }

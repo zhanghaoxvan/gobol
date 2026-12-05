@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
+
 use std::any::Any;
+
+
 
 // ==================== Attribute ====================
 
@@ -12,6 +15,8 @@ pub struct Attribute {
     pub values: Vec<String>,
     pub named: Vec<(String, String)>,
 }
+
+
 
 impl Attribute {
     pub fn new(name: impl Into<String>) -> Self {
@@ -56,6 +61,8 @@ impl Attribute {
     }
 }
 
+
+
 // ==================== Attributable Trait ====================
 
 pub trait Attributable {
@@ -86,6 +93,8 @@ macro_rules! impl_attributable {
         }
     };
 }
+
+
 
 // ==================== Visitor ====================
 
@@ -147,12 +156,16 @@ pub trait AstVisitor {
     fn visit_lambda(&mut self, _node: &Lambda) {}
 }
 
+
+
 // ==================== Node ====================
 
 pub trait AstNode {
     fn accept(&self, visitor: &mut dyn AstVisitor);
     fn as_any(&self) -> &dyn Any;
 }
+
+
 
 // ==================== Statement ====================
 
@@ -166,11 +179,15 @@ pub trait Statement: AstNode {
     fn set_source_line(&mut self, _line: i32) {}
 }
 
+
+
 // ==================== Expression ====================
 
 pub trait Expression: AstNode {
     fn as_expression(&self) -> &dyn Expression;
 }
+
+
 
 // ==================== Type trait ====================
 
@@ -181,6 +198,8 @@ pub trait Type: AstNode {
     fn as_type_any(&self) -> &dyn Any;
 }
 
+
+
 // ==================== BasicType ====================
 
 #[derive(Debug, Clone)]
@@ -188,6 +207,8 @@ pub struct BasicType {
     pub name: String,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl BasicType {
     pub fn new(name: impl Into<String>) -> Self {
@@ -200,6 +221,8 @@ impl BasicType {
 
 impl_attributable!(BasicType);
 
+
+
 impl AstNode for BasicType {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_basic_type(self);
@@ -208,6 +231,8 @@ impl AstNode for BasicType {
         self
     }
 }
+
+
 
 impl Type for BasicType {
     fn get_name(&self) -> &str {
@@ -221,6 +246,8 @@ impl Type for BasicType {
     }
 }
 
+
+
 // ==================== ArrayType (完整多维数组支持) ====================
 
 pub struct ArrayType {
@@ -228,6 +255,8 @@ pub struct ArrayType {
     size: Option<Box<dyn Expression>>, // 当前维度的大小
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ArrayType {
     /// 创建一维数组类型（基本类型 + 大小）
@@ -299,6 +328,8 @@ impl ArrayType {
     }
 }
 
+
+
 impl AstNode for ArrayType {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_array_type(self);
@@ -307,6 +338,8 @@ impl AstNode for ArrayType {
         self
     }
 }
+
+
 
 impl Type for ArrayType {
     fn get_name(&self) -> &str {
@@ -324,12 +357,16 @@ impl Type for ArrayType {
 
 impl_attributable!(ArrayType);
 
+
+
 // ==================== PointerType ====================
 
 pub struct ReferenceType {
     pub referent: Box<dyn Type>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ReferenceType {
     pub fn new(referent: Box<dyn Type>) -> Self {
@@ -344,6 +381,8 @@ impl ReferenceType {
     }
 }
 
+
+
 impl AstNode for ReferenceType {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_reference_type(self);
@@ -352,6 +391,8 @@ impl AstNode for ReferenceType {
         self
     }
 }
+
+
 
 impl Type for ReferenceType {
     fn get_name(&self) -> &str {
@@ -367,10 +408,14 @@ impl Type for ReferenceType {
 
 impl_attributable!(ReferenceType);
 
+
+
 pub struct PointerType {
     pub pointee: Box<dyn Type>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl PointerType {
     pub fn new(pointee: Box<dyn Type>) -> Self {
@@ -385,6 +430,8 @@ impl PointerType {
     }
 }
 
+
+
 impl AstNode for PointerType {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_pointer_type(self);
@@ -393,6 +440,8 @@ impl AstNode for PointerType {
         self
     }
 }
+
+
 
 impl Type for PointerType {
     fn get_name(&self) -> &str {
@@ -408,12 +457,16 @@ impl Type for PointerType {
 
 impl_attributable!(PointerType);
 
+
+
 // ==================== NullableType ====================
 
 pub struct NullableType {
     pub inner_type: Box<dyn Type>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl NullableType {
     pub fn new(inner_type: Box<dyn Type>) -> Self {
@@ -429,6 +482,8 @@ impl NullableType {
 }
 
 impl_attributable!(NullableType);
+
+
 
 impl AstNode for NullableType {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
@@ -446,6 +501,8 @@ impl AstNode for NullableType {
     }
 }
 
+
+
 impl Type for NullableType {
     fn get_name(&self) -> &str {
         self.inner_type.get_name()
@@ -457,6 +514,8 @@ impl Type for NullableType {
         self
     }
 }
+
+
 
 // ==================== FunctionType ====================
 //
@@ -470,6 +529,8 @@ pub struct FunctionType {
     return_type: Option<Box<dyn Type>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl FunctionType {
     pub fn new(param_types: Vec<Box<dyn Type>>, return_type: Option<Box<dyn Type>>) -> Self {
@@ -489,6 +550,8 @@ impl FunctionType {
 
 impl_attributable!(FunctionType);
 
+
+
 impl AstNode for FunctionType {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_function_type(self);
@@ -497,6 +560,8 @@ impl AstNode for FunctionType {
         self
     }
 }
+
+
 
 impl Type for FunctionType {
     fn get_name(&self) -> &str {
@@ -510,6 +575,8 @@ impl Type for FunctionType {
     }
 }
 
+
+
 // ==================== GenericType ====================
 
 pub struct GenericType {
@@ -517,6 +584,8 @@ pub struct GenericType {
     pub type_args: Vec<Box<dyn Type>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl GenericType {
     pub fn new(base_name: impl Into<String>, type_args: Vec<Box<dyn Type>>) -> Self {
@@ -536,6 +605,8 @@ impl GenericType {
 
 impl_attributable!(GenericType);
 
+
+
 impl AstNode for GenericType {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_basic_type(
@@ -554,6 +625,8 @@ impl AstNode for GenericType {
     }
 }
 
+
+
 impl Type for GenericType {
     fn get_name(&self) -> &str {
         &self.base_name
@@ -566,6 +639,8 @@ impl Type for GenericType {
     }
 }
 
+
+
 // ==================== Program ====================
 
 pub struct Program {
@@ -575,6 +650,8 @@ pub struct Program {
     /// them with its own `#[attr]`.
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl Program {
     pub fn new() -> Self {
@@ -593,11 +670,15 @@ impl Program {
     }
 }
 
+
+
 impl Default for Program {
     fn default() -> Self {
         Self::new()
     }
 }
+
+
 
 impl Attributable for Program {
     fn get_attributes(&self) -> &Vec<Attribute> {
@@ -608,6 +689,8 @@ impl Attributable for Program {
     }
 }
 
+
+
 impl AstNode for Program {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_program(self);
@@ -617,12 +700,16 @@ impl AstNode for Program {
     }
 }
 
+
+
 // ==================== Block ====================
 
 pub struct Block {
     statements: Vec<Box<dyn Statement>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl Block {
     pub fn new() -> Self {
@@ -641,6 +728,8 @@ impl Block {
     }
 }
 
+
+
 impl Default for Block {
     fn default() -> Self {
         Self::new()
@@ -648,6 +737,8 @@ impl Default for Block {
 }
 
 impl_attributable!(Block);
+
+
 
 impl AstNode for Block {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
@@ -658,17 +749,23 @@ impl AstNode for Block {
     }
 }
 
+
+
 impl Statement for Block {
     fn as_statement(&self) -> &dyn Statement {
         self
     }
 }
 
+
+
 impl Expression for Block {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== Parameter ====================
 
@@ -677,6 +774,8 @@ pub struct Parameter {
     r#type: Option<Box<dyn Type>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl Parameter {
     pub fn new(name: impl Into<String>, r#type: Option<Box<dyn Type>>) -> Self {
@@ -698,6 +797,8 @@ impl Parameter {
 
 impl_attributable!(Parameter);
 
+
+
 impl AstNode for Parameter {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_parameter(self);
@@ -707,6 +808,8 @@ impl AstNode for Parameter {
     }
 }
 
+
+
 // ==================== Function ====================
 
 pub struct Function {
@@ -715,8 +818,11 @@ pub struct Function {
     return_type: Option<Box<dyn Type>>,
     body: Option<Box<Block>>,
     generic_params: Vec<String>,
+    generic_bounds: Vec<(String, Vec<String>)>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl Function {
     pub fn new(
@@ -731,12 +837,18 @@ impl Function {
             return_type,
             body,
             generic_params: Vec::new(),
+            generic_bounds: Vec::new(),
             attributes: Vec::new(),
         }
     }
 
     pub fn with_generic_params(mut self, params: Vec<String>) -> Self {
         self.generic_params = params;
+        self
+    }
+
+    pub fn with_generic_bounds(mut self, bounds: Vec<(String, Vec<String>)>) -> Self {
+        self.generic_bounds = bounds;
         self
     }
 
@@ -757,6 +869,10 @@ impl Function {
         &self.generic_params
     }
 
+    pub fn get_generic_bounds(&self) -> &[(String, Vec<String>)] {
+        &self.generic_bounds
+    }
+
     pub fn get_return_type(&self) -> Option<&dyn Type> {
         self.return_type.as_deref()
     }
@@ -769,6 +885,8 @@ impl Function {
         &self.attributes
     }
 }
+
+
 
 impl AstNode for Function {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
@@ -787,6 +905,8 @@ impl Statement for Function {
 
 impl_attributable!(Function);
 
+
+
 // ==================== ExternFunc ====================
 
 pub struct ExternFunc {
@@ -796,6 +916,8 @@ pub struct ExternFunc {
     is_variadic: bool,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ExternFunc {
     pub fn new(
@@ -839,6 +961,8 @@ impl ExternFunc {
     }
 }
 
+
+
 impl AstNode for ExternFunc {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_extern_func(self);
@@ -848,6 +972,8 @@ impl AstNode for ExternFunc {
     }
 }
 
+
+
 impl Statement for ExternFunc {
     fn as_statement(&self) -> &dyn Statement {
         self
@@ -856,6 +982,8 @@ impl Statement for ExternFunc {
 
 impl_attributable!(ExternFunc);
 
+
+
 // ==================== ExternBlock ====================
 
 pub struct ExternBlock {
@@ -863,6 +991,8 @@ pub struct ExternBlock {
     functions: Vec<ExternFunc>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ExternBlock {
     pub fn new(library: Option<String>, functions: Vec<ExternFunc>) -> Self {
@@ -891,6 +1021,8 @@ impl ExternBlock {
     }
 }
 
+
+
 impl AstNode for ExternBlock {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_extern_block(self);
@@ -900,6 +1032,8 @@ impl AstNode for ExternBlock {
     }
 }
 
+
+
 impl Statement for ExternBlock {
     fn as_statement(&self) -> &dyn Statement {
         self
@@ -908,6 +1042,8 @@ impl Statement for ExternBlock {
 
 impl_attributable!(ExternBlock);
 
+
+
 // ==================== ImportStatement ====================
 
 pub struct ImportStatement {
@@ -915,6 +1051,8 @@ pub struct ImportStatement {
     alias: Option<String>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ImportStatement {
     pub fn new(path: Vec<String>, alias: Option<String>) -> Self {
@@ -940,6 +1078,8 @@ impl ImportStatement {
 
 impl_attributable!(ImportStatement);
 
+
+
 impl AstNode for ImportStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_import_statement(self);
@@ -949,11 +1089,15 @@ impl AstNode for ImportStatement {
     }
 }
 
+
+
 impl Statement for ImportStatement {
     fn as_statement(&self) -> &dyn Statement {
         self
     }
 }
+
+
 
 // ==================== FromImportStatement ====================
 
@@ -967,6 +1111,8 @@ pub struct FromImportStatement {
     wildcard: bool,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl FromImportStatement {
     pub fn new(module: String, members: Vec<(String, Option<String>)>, wildcard: bool) -> Self {
@@ -993,6 +1139,8 @@ impl FromImportStatement {
 
 impl_attributable!(FromImportStatement);
 
+
+
 impl AstNode for FromImportStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_from_import_statement(self);
@@ -1002,11 +1150,15 @@ impl AstNode for FromImportStatement {
     }
 }
 
+
+
 impl Statement for FromImportStatement {
     fn as_statement(&self) -> &dyn Statement {
         self
     }
 }
+
+
 
 // ==================== ExportStatement ====================
 
@@ -1014,6 +1166,8 @@ pub struct ExportStatement {
     names: Vec<String>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ExportStatement {
     pub fn new(names: Vec<String>) -> Self {
@@ -1030,6 +1184,8 @@ impl ExportStatement {
 
 impl_attributable!(ExportStatement);
 
+
+
 impl AstNode for ExportStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_export_statement(self);
@@ -1039,11 +1195,15 @@ impl AstNode for ExportStatement {
     }
 }
 
+
+
 impl Statement for ExportStatement {
     fn as_statement(&self) -> &dyn Statement {
         self
     }
 }
+
+
 
 // ==================== StructDefinition ====================
 
@@ -1052,6 +1212,8 @@ pub struct StructField {
     pub field_type: Option<Box<dyn Type>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl StructField {
     pub fn new(name: impl Into<String>, field_type: Option<Box<dyn Type>>) -> Self {
@@ -1065,12 +1227,16 @@ impl StructField {
 
 impl_attributable!(StructField);
 
+
+
 pub struct StructDefinition {
     name: String,
     fields: Vec<StructField>,
     generic_params: Vec<String>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl StructDefinition {
     pub fn new(
@@ -1105,6 +1271,8 @@ impl StructDefinition {
     }
 }
 
+
+
 impl AstNode for StructDefinition {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_struct_definition(self);
@@ -1114,6 +1282,8 @@ impl AstNode for StructDefinition {
     }
 }
 
+
+
 impl Statement for StructDefinition {
     fn as_statement(&self) -> &dyn Statement {
         self
@@ -1122,12 +1292,16 @@ impl Statement for StructDefinition {
 
 impl_attributable!(StructDefinition);
 
+
+
 // ==================== ImplBlock ====================
 
 pub enum ImplItem {
     Method(Box<Function>),
     Convert(Box<Function>),
 }
+
+
 
 pub struct ImplBlock {
     struct_name: String,
@@ -1136,6 +1310,8 @@ pub struct ImplBlock {
     items: Vec<ImplItem>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ImplBlock {
     pub fn new(
@@ -1178,6 +1354,8 @@ impl ImplBlock {
     }
 }
 
+
+
 impl AstNode for ImplBlock {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_impl_block(self);
@@ -1187,6 +1365,8 @@ impl AstNode for ImplBlock {
     }
 }
 
+
+
 impl Statement for ImplBlock {
     fn as_statement(&self) -> &dyn Statement {
         self
@@ -1194,6 +1374,8 @@ impl Statement for ImplBlock {
 }
 
 impl_attributable!(ImplBlock);
+
+
 
 // ==================== TraitDefinition ====================
 
@@ -1203,6 +1385,8 @@ pub struct TraitMethod {
     pub return_type: Option<Box<dyn Type>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl TraitMethod {
     pub fn new(
@@ -1221,12 +1405,16 @@ impl TraitMethod {
 
 impl_attributable!(TraitMethod);
 
+
+
 pub struct TraitDefinition {
     name: String,
     methods: Vec<TraitMethod>,
     generic_params: Vec<String>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl TraitDefinition {
     pub fn new(
@@ -1261,6 +1449,8 @@ impl TraitDefinition {
     }
 }
 
+
+
 impl AstNode for TraitDefinition {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_trait_definition(self);
@@ -1270,6 +1460,8 @@ impl AstNode for TraitDefinition {
     }
 }
 
+
+
 impl Statement for TraitDefinition {
     fn as_statement(&self) -> &dyn Statement {
         self
@@ -1277,6 +1469,8 @@ impl Statement for TraitDefinition {
 }
 
 impl_attributable!(TraitDefinition);
+
+
 
 // ==================== EnumDefinition ====================
 
@@ -1287,6 +1481,8 @@ pub struct EnumVariant {
     pub payload_types: Vec<Box<dyn Type>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl EnumVariant {
     pub fn new(name: impl Into<String>, payload_types: Vec<Box<dyn Type>>) -> Self {
@@ -1300,6 +1496,8 @@ impl EnumVariant {
 
 impl_attributable!(EnumVariant);
 
+
+
 /// An enum definition, lowered to a tagged struct by the semantic analyzer.
 ///
 /// ```gobol
@@ -1312,6 +1510,8 @@ pub struct EnumDefinition {
     variants: Vec<EnumVariant>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl EnumDefinition {
     pub fn new(
@@ -1346,6 +1546,8 @@ impl EnumDefinition {
     }
 }
 
+
+
 impl AstNode for EnumDefinition {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_enum_definition(self);
@@ -1355,6 +1557,8 @@ impl AstNode for EnumDefinition {
     }
 }
 
+
+
 impl Statement for EnumDefinition {
     fn as_statement(&self) -> &dyn Statement {
         self
@@ -1362,6 +1566,8 @@ impl Statement for EnumDefinition {
 }
 
 impl_attributable!(EnumDefinition);
+
+
 
 // ==================== IfStatement ====================
 
@@ -1372,6 +1578,8 @@ pub struct IfStatement {
     pub attributes: Vec<Attribute>,
     source_line: i32,
 }
+
+
 
 impl IfStatement {
     pub fn new(
@@ -1403,6 +1611,8 @@ impl IfStatement {
 
 impl_attributable!(IfStatement);
 
+
+
 impl AstNode for IfStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_if_statement(self);
@@ -1411,6 +1621,8 @@ impl AstNode for IfStatement {
         self
     }
 }
+
+
 
 impl Statement for IfStatement {
     fn as_statement(&self) -> &dyn Statement {
@@ -1426,11 +1638,15 @@ impl Statement for IfStatement {
     }
 }
 
+
+
 impl Expression for IfStatement {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== WhileStatement ====================
 
@@ -1440,6 +1656,8 @@ pub struct WhileStatement {
     pub attributes: Vec<Attribute>,
     source_line: i32,
 }
+
+
 
 impl WhileStatement {
     pub fn new(condition: Option<Box<dyn Expression>>, body: Option<Box<dyn Statement>>) -> Self {
@@ -1462,6 +1680,8 @@ impl WhileStatement {
 
 impl_attributable!(WhileStatement);
 
+
+
 impl AstNode for WhileStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_while_statement(self);
@@ -1470,6 +1690,8 @@ impl AstNode for WhileStatement {
         self
     }
 }
+
+
 
 impl Statement for WhileStatement {
     fn as_statement(&self) -> &dyn Statement {
@@ -1485,6 +1707,8 @@ impl Statement for WhileStatement {
     }
 }
 
+
+
 // ==================== ForStatement ====================
 
 pub struct ForStatement {
@@ -1494,6 +1718,8 @@ pub struct ForStatement {
     pub attributes: Vec<Attribute>,
     source_line: i32,
 }
+
+
 
 impl ForStatement {
     pub fn new(
@@ -1543,6 +1769,8 @@ impl ForStatement {
 
 impl_attributable!(ForStatement);
 
+
+
 impl AstNode for ForStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_for_statement(self);
@@ -1551,6 +1779,8 @@ impl AstNode for ForStatement {
         self
     }
 }
+
+
 
 impl Statement for ForStatement {
     fn as_statement(&self) -> &dyn Statement {
@@ -1574,6 +1804,8 @@ pub struct ReturnStatement {
     source_line: i32,
 }
 
+
+
 impl ReturnStatement {
     pub fn new(value: Option<Box<dyn Expression>>) -> Self {
         ReturnStatement {
@@ -1590,6 +1822,8 @@ impl ReturnStatement {
 
 impl_attributable!(ReturnStatement);
 
+
+
 impl AstNode for ReturnStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_return_statement(self);
@@ -1598,6 +1832,8 @@ impl AstNode for ReturnStatement {
         self
     }
 }
+
+
 
 impl Statement for ReturnStatement {
     fn as_statement(&self) -> &dyn Statement {
@@ -1613,12 +1849,16 @@ impl Statement for ReturnStatement {
     }
 }
 
+
+
 // ==================== BreakStatement ====================
 
 pub struct BreakStatement {
     pub attributes: Vec<Attribute>,
     source_line: i32,
 }
+
+
 
 impl BreakStatement {
     pub fn new() -> Self {
@@ -1629,6 +1869,8 @@ impl BreakStatement {
     }
 }
 
+
+
 impl Default for BreakStatement {
     fn default() -> Self {
         Self::new()
@@ -1636,6 +1878,8 @@ impl Default for BreakStatement {
 }
 
 impl_attributable!(BreakStatement);
+
+
 
 impl AstNode for BreakStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
@@ -1645,6 +1889,8 @@ impl AstNode for BreakStatement {
         self
     }
 }
+
+
 
 impl Statement for BreakStatement {
     fn as_statement(&self) -> &dyn Statement {
@@ -1660,12 +1906,16 @@ impl Statement for BreakStatement {
     }
 }
 
+
+
 // ==================== ContinueStatement ====================
 
 pub struct ContinueStatement {
     pub attributes: Vec<Attribute>,
     source_line: i32,
 }
+
+
 
 impl ContinueStatement {
     pub fn new() -> Self {
@@ -1676,6 +1926,8 @@ impl ContinueStatement {
     }
 }
 
+
+
 impl Default for ContinueStatement {
     fn default() -> Self {
         Self::new()
@@ -1683,6 +1935,8 @@ impl Default for ContinueStatement {
 }
 
 impl_attributable!(ContinueStatement);
+
+
 
 impl AstNode for ContinueStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
@@ -1692,6 +1946,8 @@ impl AstNode for ContinueStatement {
         self
     }
 }
+
+
 
 impl Statement for ContinueStatement {
     fn as_statement(&self) -> &dyn Statement {
@@ -1707,6 +1963,8 @@ impl Statement for ContinueStatement {
     }
 }
 
+
+
 // ==================== Declaration ====================
 
 pub struct Declaration {
@@ -1717,6 +1975,8 @@ pub struct Declaration {
     pub attributes: Vec<Attribute>,
     source_line: i32,
 }
+
+
 
 impl Declaration {
     pub fn new(
@@ -1754,6 +2014,8 @@ impl Declaration {
 
 impl_attributable!(Declaration);
 
+
+
 impl AstNode for Declaration {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_declaration(self);
@@ -1762,6 +2024,8 @@ impl AstNode for Declaration {
         self
     }
 }
+
+
 
 impl Statement for Declaration {
     fn as_statement(&self) -> &dyn Statement {
@@ -1777,6 +2041,8 @@ impl Statement for Declaration {
     }
 }
 
+
+
 // ==================== ExpressionStatement ====================
 
 pub struct ExpressionStatement {
@@ -1785,6 +2051,8 @@ pub struct ExpressionStatement {
     pub attributes: Vec<Attribute>,
     source_line: i32,
 }
+
+
 
 impl ExpressionStatement {
     pub fn new(expression: Option<Box<dyn Expression>>) -> Self {
@@ -1812,6 +2080,8 @@ impl ExpressionStatement {
 
 impl_attributable!(ExpressionStatement);
 
+
+
 impl AstNode for ExpressionStatement {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_expression_statement(self);
@@ -1820,6 +2090,8 @@ impl AstNode for ExpressionStatement {
         self
     }
 }
+
+
 
 impl Statement for ExpressionStatement {
     fn as_statement(&self) -> &dyn Statement {
@@ -1835,6 +2107,8 @@ impl Statement for ExpressionStatement {
     }
 }
 
+
+
 // ==================== BinaryExpression ====================
 
 pub struct BinaryExpression {
@@ -1843,6 +2117,8 @@ pub struct BinaryExpression {
     right: Option<Box<dyn Expression>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl BinaryExpression {
     pub fn new(
@@ -1873,6 +2149,8 @@ impl BinaryExpression {
 
 impl_attributable!(BinaryExpression);
 
+
+
 impl AstNode for BinaryExpression {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_binary_expression(self);
@@ -1882,11 +2160,15 @@ impl AstNode for BinaryExpression {
     }
 }
 
+
+
 impl Expression for BinaryExpression {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== UnaryExpression ====================
 
@@ -1895,6 +2177,8 @@ pub struct UnaryExpression {
     operand: Option<Box<dyn Expression>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl UnaryExpression {
     pub fn new(op: impl Into<String>, operand: Option<Box<dyn Expression>>) -> Self {
@@ -1916,6 +2200,8 @@ impl UnaryExpression {
 
 impl_attributable!(UnaryExpression);
 
+
+
 impl AstNode for UnaryExpression {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_unary_expression(self);
@@ -1925,11 +2211,15 @@ impl AstNode for UnaryExpression {
     }
 }
 
+
+
 impl Expression for UnaryExpression {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== CastExpression ====================
 
@@ -1938,6 +2228,8 @@ pub struct CastExpression {
     target_type: Box<dyn Type>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl CastExpression {
     pub fn new(expression: Option<Box<dyn Expression>>, target_type: Box<dyn Type>) -> Self {
@@ -1959,6 +2251,8 @@ impl CastExpression {
 
 impl_attributable!(CastExpression);
 
+
+
 impl AstNode for CastExpression {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_cast_expression(self);
@@ -1968,11 +2262,15 @@ impl AstNode for CastExpression {
     }
 }
 
+
+
 impl Expression for CastExpression {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== FunctionCall ====================
 
@@ -1981,6 +2279,8 @@ pub struct FunctionCall {
     arguments: Option<Vec<Box<dyn Expression>>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl FunctionCall {
     pub fn new(
@@ -2005,6 +2305,8 @@ impl FunctionCall {
 
 impl_attributable!(FunctionCall);
 
+
+
 impl AstNode for FunctionCall {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_function_call(self);
@@ -2014,11 +2316,15 @@ impl AstNode for FunctionCall {
     }
 }
 
+
+
 impl Expression for FunctionCall {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== Lambda ====================
 
@@ -2032,6 +2338,8 @@ pub struct Lambda {
     generic_params: Vec<String>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl Lambda {
     pub fn new(
@@ -2070,6 +2378,8 @@ impl Lambda {
     }
 }
 
+
+
 impl AstNode for Lambda {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_lambda(self);
@@ -2079,6 +2389,8 @@ impl AstNode for Lambda {
     }
 }
 
+
+
 impl Expression for Lambda {
     fn as_expression(&self) -> &dyn Expression {
         self
@@ -2086,6 +2398,8 @@ impl Expression for Lambda {
 }
 
 impl_attributable!(Lambda);
+
+
 
 // ==================== PathAccess ====================
 
@@ -2096,6 +2410,8 @@ pub struct PathAccess {
     pub member: String,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl PathAccess {
     pub fn new(path: Vec<String>, member: impl Into<String>) -> Self {
@@ -2123,6 +2439,8 @@ impl PathAccess {
 
 impl_attributable!(PathAccess);
 
+
+
 impl AstNode for PathAccess {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_path_access(self);
@@ -2132,11 +2450,15 @@ impl AstNode for PathAccess {
     }
 }
 
+
+
 impl Expression for PathAccess {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== MemberAccess ====================
 
@@ -2145,6 +2467,8 @@ pub struct MemberAccess {
     member: String,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl MemberAccess {
     pub fn new(object: Option<Box<dyn Expression>>, member: impl Into<String>) -> Self {
@@ -2166,6 +2490,8 @@ impl MemberAccess {
 
 impl_attributable!(MemberAccess);
 
+
+
 impl AstNode for MemberAccess {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_member_access(self);
@@ -2175,11 +2501,15 @@ impl AstNode for MemberAccess {
     }
 }
 
+
+
 impl Expression for MemberAccess {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== ArrayIndex ====================
 
@@ -2188,6 +2518,8 @@ pub struct ArrayIndex {
     index: Option<Box<dyn Expression>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ArrayIndex {
     pub fn new(array: Option<Box<dyn Expression>>, index: Option<Box<dyn Expression>>) -> Self {
@@ -2207,6 +2539,8 @@ impl ArrayIndex {
     }
 }
 
+
+
 impl AstNode for ArrayIndex {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_array_index(self);
@@ -2216,6 +2550,8 @@ impl AstNode for ArrayIndex {
     }
 }
 
+
+
 impl Expression for ArrayIndex {
     fn as_expression(&self) -> &dyn Expression {
         self
@@ -2224,12 +2560,16 @@ impl Expression for ArrayIndex {
 
 impl_attributable!(ArrayIndex);
 
+
+
 // ==================== GroupedExpression ====================
 
 pub struct GroupedExpression {
     expression: Option<Box<dyn Expression>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl GroupedExpression {
     pub fn new(expression: Option<Box<dyn Expression>>) -> Self {
@@ -2246,6 +2586,8 @@ impl GroupedExpression {
 
 impl_attributable!(GroupedExpression);
 
+
+
 impl AstNode for GroupedExpression {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_grouped_expression(self);
@@ -2255,11 +2597,15 @@ impl AstNode for GroupedExpression {
     }
 }
 
+
+
 impl Expression for GroupedExpression {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== Identifier ====================
 
@@ -2267,6 +2613,8 @@ pub struct Identifier {
     name: String,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl Identifier {
     pub fn new(name: impl Into<String>) -> Self {
@@ -2283,6 +2631,8 @@ impl Identifier {
 
 impl_attributable!(Identifier);
 
+
+
 impl AstNode for Identifier {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_identifier(self);
@@ -2292,11 +2642,15 @@ impl AstNode for Identifier {
     }
 }
 
+
+
 impl Expression for Identifier {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== NumberLiteral ====================
 
@@ -2305,6 +2659,8 @@ pub struct NumberLiteral {
     is_float: bool,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl NumberLiteral {
     pub fn new(value: f64) -> Self {
@@ -2343,11 +2699,15 @@ impl AstNode for NumberLiteral {
     }
 }
 
+
+
 impl Expression for NumberLiteral {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== StringLiteral ====================
 
@@ -2355,6 +2715,8 @@ pub struct StringLiteral {
     value: String,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl StringLiteral {
     pub fn new(value: impl Into<String>) -> Self {
@@ -2417,6 +2779,8 @@ impl StringLiteral {
 
 impl_attributable!(StringLiteral);
 
+
+
 impl AstNode for StringLiteral {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_string_literal(self);
@@ -2426,11 +2790,15 @@ impl AstNode for StringLiteral {
     }
 }
 
+
+
 impl Expression for StringLiteral {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== BooleanLiteral ====================
 
@@ -2438,6 +2806,8 @@ pub struct BooleanLiteral {
     value: bool,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl BooleanLiteral {
     pub fn new(value: bool) -> Self {
@@ -2454,6 +2824,8 @@ impl BooleanLiteral {
 
 impl_attributable!(BooleanLiteral);
 
+
+
 impl AstNode for BooleanLiteral {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_boolean_literal(self);
@@ -2463,17 +2835,23 @@ impl AstNode for BooleanLiteral {
     }
 }
 
+
+
 impl Expression for BooleanLiteral {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
 
+
+
 // ==================== NullLiteral ====================
 
 pub struct NullLiteral {
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl NullLiteral {
     pub fn new() -> Self {
@@ -2483,6 +2861,8 @@ impl NullLiteral {
     }
 }
 
+
+
 impl Default for NullLiteral {
     fn default() -> Self {
         Self::new()
@@ -2490,6 +2870,8 @@ impl Default for NullLiteral {
 }
 
 impl_attributable!(NullLiteral);
+
+
 
 impl AstNode for NullLiteral {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
@@ -2500,11 +2882,15 @@ impl AstNode for NullLiteral {
     }
 }
 
+
+
 impl Expression for NullLiteral {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== FormatString ====================
 
@@ -2513,6 +2899,8 @@ pub struct VariablePosition {
     pub value: Option<Box<dyn Expression>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl Clone for VariablePosition {
     fn clone(&self) -> Self {
@@ -2526,11 +2914,15 @@ impl Clone for VariablePosition {
 
 impl_attributable!(VariablePosition);
 
+
+
 pub struct FormatString {
     value: String,
     variables: Vec<VariablePosition>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl FormatString {
     pub fn new(value: impl Into<String>) -> Self {
@@ -2999,6 +3391,8 @@ impl FormatString {
     }
 }
 
+
+
 impl AstNode for FormatString {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_format_string(self);
@@ -3008,6 +3402,8 @@ impl AstNode for FormatString {
     }
 }
 
+
+
 impl Expression for FormatString {
     fn as_expression(&self) -> &dyn Expression {
         self
@@ -3016,12 +3412,16 @@ impl Expression for FormatString {
 
 impl_attributable!(FormatString);
 
+
+
 // ==================== RangeExpression ====================
 
 pub struct RangeExpression {
     arguments: Vec<Box<dyn Expression>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl RangeExpression {
     pub fn new(arguments: Vec<Box<dyn Expression>>) -> Self {
@@ -3038,6 +3438,8 @@ impl RangeExpression {
 
 impl_attributable!(RangeExpression);
 
+
+
 impl AstNode for RangeExpression {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_range_expression(self);
@@ -3047,11 +3449,15 @@ impl AstNode for RangeExpression {
     }
 }
 
+
+
 impl Expression for RangeExpression {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== ArrayLiteral ====================
 
@@ -3060,6 +3466,8 @@ pub struct ArrayLiteral {
     is_tuple: bool,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl ArrayLiteral {
     pub fn new(elements: Vec<Box<dyn Expression>>) -> Self {
@@ -3089,6 +3497,8 @@ impl ArrayLiteral {
 
 impl_attributable!(ArrayLiteral);
 
+
+
 impl AstNode for ArrayLiteral {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_array_literal(self);
@@ -3098,11 +3508,15 @@ impl AstNode for ArrayLiteral {
     }
 }
 
+
+
 impl Expression for ArrayLiteral {
     fn as_expression(&self) -> &dyn Expression {
         self
     }
 }
+
+
 
 // ==================== StructFieldInit ====================
 
@@ -3116,6 +3530,8 @@ pub enum StructFieldInit {
     Positional(Box<dyn Expression>),
 }
 
+
+
 // ==================== StructLiteral ====================
 
 pub struct StructLiteral {
@@ -3123,6 +3539,8 @@ pub struct StructLiteral {
     fields: Vec<StructFieldInit>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl StructLiteral {
     pub fn new(type_name: impl Into<String>, fields: Vec<StructFieldInit>) -> Self {
@@ -3142,6 +3560,8 @@ impl StructLiteral {
     }
 }
 
+
+
 impl AstNode for StructLiteral {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_struct_literal(self);
@@ -3150,6 +3570,8 @@ impl AstNode for StructLiteral {
         self
     }
 }
+
+
 
 impl Expression for StructLiteral {
     fn as_expression(&self) -> &dyn Expression {
@@ -3173,6 +3595,8 @@ pub enum MatchPattern {
     },
 }
 
+
+
 #[derive(Debug, Clone)]
 pub enum RtValueSimple {
     Int(i64),
@@ -3181,6 +3605,8 @@ pub enum RtValueSimple {
     Bool(bool),
 }
 
+
+
 // ==================== MatchArm ====================
 
 pub struct MatchArm {
@@ -3188,6 +3614,8 @@ pub struct MatchArm {
     pub body: Option<Box<dyn Statement>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl MatchArm {
     pub fn new(pattern: MatchPattern, body: Option<Box<dyn Statement>>) -> Self {
@@ -3201,6 +3629,8 @@ impl MatchArm {
 
 impl_attributable!(MatchArm);
 
+
+
 // ==================== MatchExpression ====================
 
 pub struct MatchExpression {
@@ -3208,6 +3638,8 @@ pub struct MatchExpression {
     arms: Vec<MatchArm>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl MatchExpression {
     pub fn new(scrutinee: Option<Box<dyn Expression>>, arms: Vec<MatchArm>) -> Self {
@@ -3227,6 +3659,8 @@ impl MatchExpression {
     }
 }
 
+
+
 impl AstNode for MatchExpression {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_match_expression(self);
@@ -3236,11 +3670,15 @@ impl AstNode for MatchExpression {
     }
 }
 
+
+
 impl Statement for MatchExpression {
     fn as_statement(&self) -> &dyn Statement {
         self
     }
 }
+
+
 
 impl Expression for MatchExpression {
     fn as_expression(&self) -> &dyn Expression {
@@ -3250,17 +3688,21 @@ impl Expression for MatchExpression {
 
 impl_attributable!(MatchExpression);
 
+
+
 // ==================== TryOperator ====================
 
 /// The `?` postfix operator: `expr?`.
 ///
-/// If `expr` is `Result<T, E>` and is `Err`, the current function returns
-/// immediately with that `Err`.  Otherwise the expression evaluates to the
-/// inner `T` value.
+/// If `expr` implements the standard `Try` protocol and is residual, the
+/// current function returns immediately. Otherwise the expression evaluates
+/// to the protocol's output type.
 pub struct TryOperator {
     inner: Option<Box<dyn Expression>>,
     pub attributes: Vec<Attribute>,
 }
+
+
 
 impl TryOperator {
     pub fn new(inner: Option<Box<dyn Expression>>) -> Self {
@@ -3275,6 +3717,8 @@ impl TryOperator {
     }
 }
 
+
+
 impl AstNode for TryOperator {
     fn accept(&self, visitor: &mut dyn AstVisitor) {
         visitor.visit_try_operator(self);
@@ -3283,6 +3727,8 @@ impl AstNode for TryOperator {
         self
     }
 }
+
+
 
 impl Expression for TryOperator {
     fn as_expression(&self) -> &dyn Expression {

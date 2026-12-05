@@ -1,20 +1,50 @@
+
+
 use clap::{CommandFactory, Parser, Subcommand};
+
+
 use colored::*;
+
+
 use git2::{Repository, ResetType};
+
+
 use gobol_cli as gobol;
+
+
 use serde::{Deserialize, Serialize};
+
+
 use std::collections::{HashMap, HashSet};
+
+
 use std::fs;
+
+
 use std::io::{self, Write};
+
+
 use std::path::{Path, PathBuf};
+
+
 use std::process;
+
+
 
 // ============ 常量 ============
 
 const GRAPE_TOML: &str = "grape.toml";
+
+
 const GRAPE_LOCK: &str = "grape.lock";
+
+
 const GRAPE_ERR: &str = "grape.err";
+
+
 const LIB_DIR: &str = "lib";
+
+
 
 // ============ 错误处理 ============
 
@@ -30,6 +60,8 @@ pub enum GrapeError {
     CommandFailed(String),
     NetworkError { dep: String, reason: String },
 }
+
+
 
 fn collect_dependency_manifests(config: &GrapeToml) -> Result<GrapeToml> {
     fn collect(config: &GrapeToml, visited: &mut HashSet<PathBuf>) -> Result<GrapeToml> {
@@ -51,6 +83,8 @@ fn collect_dependency_manifests(config: &GrapeToml) -> Result<GrapeToml> {
     collect(config, &mut HashSet::new())
 }
 
+
+
 impl std::fmt::Display for GrapeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -69,9 +103,15 @@ impl std::fmt::Display for GrapeError {
     }
 }
 
+
+
 impl std::error::Error for GrapeError {}
 
+
+
 type Result<T> = std::result::Result<T, GrapeError>;
+
+
 
 // ============ 数据结构 ============
 
@@ -89,6 +129,8 @@ pub struct GrapeToml {
     pub optimize: Option<gobol::config::OptimizeConfig>,
 }
 
+
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Project {
     pub name: String,
@@ -101,6 +143,8 @@ pub struct Project {
     pub license: Option<String>,
 }
 
+
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DependencySpec {
     pub repo: String,
@@ -109,11 +153,15 @@ pub struct DependencySpec {
     pub optional: Option<bool>,
 }
 
+
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GrapeLock {
     pub version: u32,
     pub packages: HashMap<String, LockedPackage>,
 }
+
+
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LockedPackage {
@@ -121,6 +169,8 @@ pub struct LockedPackage {
     pub tag: String,
     pub commit: String,
 }
+
+
 
 // ============ 路径工具 ============
 
@@ -135,15 +185,21 @@ fn target_dir() -> PathBuf {
     PathBuf::from("target")
 }
 
+
+
 /// Base directory for cached packages: `target/grape/packages/`
 fn packages_dir() -> PathBuf {
     target_dir().join("grape").join("packages")
 }
 
+
+
 /// Project library directory: `lib/`
 fn lib_dir() -> PathBuf {
     PathBuf::from(LIB_DIR)
 }
+
+
 
 impl DependencySpec {
     fn git_url(&self) -> String {
@@ -169,6 +225,8 @@ impl DependencySpec {
     }
 }
 
+
+
 // ============ 错误日志 ============
 
 /// Append a failed dependency to `grape.err`.
@@ -181,12 +239,16 @@ fn log_failed_dep(name: &str, reason: &str) {
         .and_then(|mut f| f.write_all(entry.as_bytes()));
 }
 
+
+
 fn chrono_or_now() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| format!("{}", d.as_secs()))
         .unwrap_or_else(|_| "0".to_string())
 }
+
+
 
 /// Print previously failed dependencies, then remove the error log.
 fn report_failed_deps() {
@@ -223,6 +285,8 @@ Examples:
   grape update --latest
   grape build --release -o myapp"
 )]
+
+
 struct GrapeCli {
     /// Show the version (same as `grape version`)
     #[arg(long = "version", hide = true)]
@@ -231,6 +295,8 @@ struct GrapeCli {
     #[command(subcommand)]
     command: Option<Commands>,
 }
+
+
 
 #[derive(Debug, Subcommand)]
 enum Commands {
@@ -275,6 +341,8 @@ enum Commands {
     /// Show the version
     Version,
 }
+
+
 
 /// Build options shared by `grape run`, `grape build` and `grape debug`,
 /// BEFORE merging with the `[build]` section of grape.toml. Tokens after a
@@ -335,6 +403,8 @@ struct BuildArgs {
     program_args: Vec<String>,
 }
 
+
+
 fn main() {
     let cli = GrapeCli::parse();
 
@@ -375,6 +445,8 @@ fn main() {
 
     report_failed_deps();
 }
+
+
 
 // ============ 命令实现 ============
 
@@ -446,6 +518,8 @@ func main() {
     Ok(())
 }
 
+
+
 fn cmd_add(deps: &[String], optional: bool) -> Result<()> {
     let mut config = read_grape_toml()?;
 
@@ -514,6 +588,8 @@ fn cmd_add(deps: &[String], optional: bool) -> Result<()> {
     Ok(())
 }
 
+
+
 fn cmd_remove(names: &[String]) -> Result<()> {
     let mut config = read_grape_toml()?;
 
@@ -542,6 +618,8 @@ fn cmd_remove(names: &[String]) -> Result<()> {
     println!(" Dependencies removed successfully");
     Ok(())
 }
+
+
 
 fn cmd_update(name: Option<&str>, use_latest: bool) -> Result<()> {
     let mut config = read_grape_toml()?;
@@ -620,6 +698,8 @@ fn cmd_update(name: Option<&str>, use_latest: bool) -> Result<()> {
     Ok(())
 }
 
+
+
 fn cmd_list() -> Result<()> {
     let config = read_grape_toml()?;
 
@@ -650,6 +730,8 @@ fn cmd_list() -> Result<()> {
     Ok(())
 }
 
+
+
 // ============ cmd_run — build + optionally execute ============
 
 fn cmd_run(args: &BuildArgs) -> Result<()> {
@@ -657,9 +739,13 @@ fn cmd_run(args: &BuildArgs) -> Result<()> {
     build_project(args, false)
 }
 
+
+
 fn cmd_debug(args: &BuildArgs) -> Result<()> {
     build_project(&apply_debug_profile(args), false)
 }
+
+
 
 /// Apply the debug profile: always a debug build with debugger
 /// instrumentation. The profile wins over an explicit `--release` — the old
@@ -672,6 +758,8 @@ fn apply_debug_profile(args: &BuildArgs) -> BuildArgs {
     debug_args.debugger = true;
     debug_args
 }
+
+
 
 // ============ cmd_build — independent build command ============
 
@@ -923,6 +1011,8 @@ fn build_project(args: &BuildArgs, compile_only: bool) -> Result<()> {
     Ok(())
 }
 
+
+
 /// Run a freshly built binary. On the host target it is executed directly;
 /// for cross-compiled targets an appropriate QEMU is invoked automatically
 /// (`qemu-<arch>` for Linux user targets, `qemu-system-<arch> -kernel` for
@@ -1011,6 +1101,8 @@ fn run_compiled_binary(
     Ok(())
 }
 
+
+
 fn normalize_breakpoints(values: &[String]) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for value in values {
@@ -1033,6 +1125,8 @@ fn normalize_breakpoints(values: &[String]) -> Result<Vec<String>> {
     lines.dedup();
     Ok(lines.into_iter().map(|line| line.to_string()).collect())
 }
+
+
 
 fn cmd_clean() -> Result<()> {
     println!("Cleaning build artifacts and cached packages...");
@@ -1064,16 +1158,22 @@ fn cmd_clean() -> Result<()> {
     Ok(())
 }
 
+
+
 // ============ 辅助函数 ============
 
 fn read_grape_toml() -> Result<GrapeToml> {
     read_grape_toml_at(Path::new(GRAPE_TOML))
 }
 
+
+
 fn read_grape_toml_at(path: &Path) -> Result<GrapeToml> {
     let contents = fs::read_to_string(path).map_err(GrapeError::Io)?;
     toml::from_str(&contents).map_err(|e| GrapeError::Toml(format!("{}: {}", path.display(), e)))
 }
+
+
 
 /// Merge a package manifest with a nested manifest. Values from `lower`
 /// override values from `upper`; dependency tables are merged recursively.
@@ -1120,10 +1220,14 @@ fn merge_grape_toml(upper: &GrapeToml, lower: &GrapeToml) -> GrapeToml {
     }
 }
 
+
+
 fn save_grape_toml(config: &GrapeToml) -> Result<()> {
     let toml_str = toml::to_string_pretty(config).map_err(|e| GrapeError::Toml(e.to_string()))?;
     fs::write(GRAPE_TOML, toml_str).map_err(GrapeError::Io)
 }
+
+
 
 fn read_lock_file() -> Result<GrapeLock> {
     if !Path::new(GRAPE_LOCK).exists() {
@@ -1136,10 +1240,14 @@ fn read_lock_file() -> Result<GrapeLock> {
     toml::from_str(&contents).map_err(|e| GrapeError::Toml(e.to_string()))
 }
 
+
+
 fn save_lock_file(lock: &GrapeLock) -> Result<()> {
     let toml_str = toml::to_string_pretty(lock).map_err(|e| GrapeError::Toml(e.to_string()))?;
     fs::write(GRAPE_LOCK, toml_str).map_err(GrapeError::Io)
 }
+
+
 
 fn update_lock_file(config: &GrapeToml) -> Result<()> {
     let mut lock = read_lock_file()?;
@@ -1163,6 +1271,8 @@ fn update_lock_file(config: &GrapeToml) -> Result<()> {
     save_lock_file(&lock)
 }
 
+
+
 fn verify_lock_file(config: &GrapeToml) -> Result<()> {
     let lock = read_lock_file()?;
 
@@ -1180,6 +1290,8 @@ fn verify_lock_file(config: &GrapeToml) -> Result<()> {
 
     Ok(())
 }
+
+
 
 // ============ 依赖解析 ============
 
@@ -1226,6 +1338,8 @@ fn resolve_dependencies(
     Ok(())
 }
 
+
+
 // ============ 包下载 ============
 
 fn download_package(spec: &DependencySpec) -> Result<()> {
@@ -1257,6 +1371,8 @@ fn download_package(spec: &DependencySpec) -> Result<()> {
     }
 }
 
+
+
 fn clone_tag_shallow(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     let status = std::process::Command::new("git")
         .args([
@@ -1280,6 +1396,8 @@ fn clone_tag_shallow(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> 
         )))
     }
 }
+
+
 
 fn clone_tag_full(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     let repo = Repository::clone(git_url, target_dir).map_err(GrapeError::Git)?;
@@ -1313,6 +1431,8 @@ fn clone_tag_full(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+
+
 fn get_current_commit(repo_path: &Path) -> Result<String> {
     let repo = Repository::open(repo_path).map_err(GrapeError::Git)?;
     let head = repo.head().map_err(GrapeError::Git)?;
@@ -1321,6 +1441,8 @@ fn get_current_commit(repo_path: &Path) -> Result<String> {
         .ok_or_else(|| GrapeError::NotFound("No commit found".to_string()))?;
     Ok(commit_id.to_string())
 }
+
+
 
 // ============ Tag 验证与获取 ============
 
@@ -1341,6 +1463,8 @@ fn tag_exists_remote(spec: &DependencySpec) -> bool {
         }
     }
 }
+
+
 
 /// Fetch the latest tag from a GitHub repository using `git ls-remote`.
 fn fetch_latest_tag(repo: &str) -> std::result::Result<String, String> {
@@ -1378,6 +1502,8 @@ fn fetch_latest_tag(repo: &str) -> std::result::Result<String, String> {
     Ok(tags[0].to_string())
 }
 
+
+
 fn compare_tags(a: &str, b: &str) -> std::cmp::Ordering {
     let a_clean = a.trim_start_matches('v');
     let b_clean = b.trim_start_matches('v');
@@ -1393,6 +1519,8 @@ fn compare_tags(a: &str, b: &str) -> std::cmp::Ordering {
 
     a_parts.cmp(&b_parts)
 }
+
+
 
 // ============ 库路径构建 ============
 
@@ -1467,12 +1595,16 @@ fn find_std_path() -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
+
+
 fn install_std_paths(install_dir: &Path) -> Vec<PathBuf> {
     [install_dir.join("lib"), install_dir.to_path_buf()]
         .into_iter()
         .filter(|path| path.join("std").is_dir())
         .collect()
 }
+
+
 
 fn build_lib_paths(config: &GrapeToml) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();

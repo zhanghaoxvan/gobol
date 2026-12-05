@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+#[path = "semantic_analyzer/visitor.rs"]
+mod visitor;
 use crate::ast::*;
 use crate::ast_builder::AstBuilder;
 use crate::environment::*;
@@ -9,6 +11,57 @@ use crate::token::{Token, TokenType};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+
+fn parse_generic_type_arguments(name: &str) -> Vec<String> {
+    let Some(open) = name.find('<') else {
+        return Vec::new();
+    };
+    let Some(close) = name.rfind('>') else {
+        return Vec::new();
+    };
+    if close <= open {
+        return Vec::new();
+    }
+
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = open + 1;
+    for (offset, ch) in name[open + 1..close].char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(name[start..open + 1 + offset].trim().to_string());
+                start = open + 2 + offset;
+            }
+            _ => {}
+        }
+    }
+    let last = name[start..close].trim();
+    if !last.is_empty() {
+        args.push(last.to_string());
+    }
+    args
+}
+
+
+
+fn parse_data_type_name(name: &str) -> DataType {
+    let name = name.trim();
+    match name {
+        "int" | "byte" => DataType::Int,
+        "float" => DataType::Float,
+        "str" => DataType::Str,
+        "bool" => DataType::Bool,
+        "none" | "()" => DataType::None_,
+        _ if name.ends_with("[]") => {
+            DataType::Array(Box::new(parse_data_type_name(&name[..name.len() - 2])))
+        }
+        _ => DataType::Struct(name.to_string()),
+    }
+}
+
+
 
 fn resolve_enum_payload_type(
     scrutinee: &DataType,
@@ -42,11 +95,15 @@ fn resolve_enum_payload_type(
         .unwrap_or_else(|| declared.clone())
 }
 
+
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BuildMode {
     Debug,
     Release,
 }
+
+
 
 pub struct SemanticAnalyzer {
     env: Environment,
@@ -77,11 +134,14 @@ pub struct SemanticAnalyzer {
     /// the `std` visibility + prefix fallback.
     visible_modules: HashMap<String, std::collections::HashSet<String>>,
     current_generic_params: Vec<String>,
+    current_generic_bounds: HashMap<String, Vec<String>>,
+    current_bound_method_signatures: HashMap<String, DataType>,
     build_mode: BuildMode,
     /// Trait definitions: trait_name -> { name, methods, generic_params }
     trait_defs: HashMap<String, TraitDefInfo>,
     /// Pending trait impl validations: (struct_name, trait_name, items)
     pending_trait_impls: Vec<(String, String, Vec<String>)>,
+    pending_generic_bound_checks: Vec<(DataType, String, i32)>,
     /// Structured errors for LSP: (line, col, message)
     pub structured_errors: Vec<(i32, i32, String)>,
     diagnostic_tokens: Vec<Token>,
@@ -100,6 +160,7 @@ pub struct SemanticAnalyzer {
     /// name -> (generic params, param types, return type). Populated for
     /// top-level generic functions so `var a: float = identity(3.5)` type-checks.
     generic_signatures: HashMap<String, (Vec<String>, Vec<DataType>, DataType)>,
+    generic_function_bounds: HashMap<String, Vec<(String, Vec<String>)>>,
     function_signatures: HashMap<String, DataType>,
     /// 枚举变体信息: enum_name -> (variant_names, per-variant payload types)
     enum_info: HashMap<String, (Vec<String>, Vec<Vec<DataType>>)>,
@@ -107,6 +168,8 @@ pub struct SemanticAnalyzer {
     /// 当前 match 中绑定的变量: arm_index -> (pattern_path -> var_name)
     match_bindings: Vec<HashMap<String, DataType>>,
 }
+
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternLink {
@@ -117,13 +180,19 @@ pub struct ExternLink {
     pub optional: bool,
 }
 
+
+
 /// Registered trait method signature for validation
 #[derive(Debug, Clone)]
 struct TraitMethodSig {
     name: String,
     param_count: usize,
     dynamic: bool,
+    parameters: Vec<DataType>,
+    return_type: DataType,
 }
+
+
 
 /// Registered trait definition for `impl Trait for Type` validation
 #[derive(Debug, Clone)]
@@ -132,6 +201,8 @@ struct TraitDefInfo {
     methods: Vec<TraitMethodSig>,
     generic_params: Vec<String>,
 }
+
+
 
 impl SemanticAnalyzer {
     pub fn new() -> Self {
@@ -157,9 +228,12 @@ impl SemanticAnalyzer {
             module_aliases: HashMap::new(),
             visible_modules: HashMap::new(),
             current_generic_params: Vec::new(),
+            current_generic_bounds: HashMap::new(),
+            current_bound_method_signatures: HashMap::new(),
             build_mode: BuildMode::Debug,
             trait_defs: HashMap::new(),
             pending_trait_impls: Vec::new(),
+            pending_generic_bound_checks: Vec::new(),
             structured_errors: Vec::new(),
             diagnostic_tokens: Vec::new(),
             current_error_line: 0,
@@ -168,6 +242,7 @@ impl SemanticAnalyzer {
             target: String::new(),
             impl_methods: HashSet::new(),
             generic_signatures: HashMap::new(),
+            generic_function_bounds: HashMap::new(),
             function_signatures: HashMap::new(),
             enum_info: HashMap::new(),
             enum_generic_params: HashMap::new(),
@@ -292,6 +367,8 @@ impl SemanticAnalyzer {
                                 name: n.to_string(),
                                 param_count: *pc,
                                 dynamic: false,
+                                parameters: vec![DataType::Unknown; pc.saturating_sub(1)],
+                                return_type: DataType::Unknown,
                             })
                             .collect(),
                         generic_params: vec!["T".to_string()],
@@ -345,10 +422,164 @@ impl SemanticAnalyzer {
         None
     }
 
+    fn trait_method_signatures(&mut self, trait_def: &TraitDefinition) -> Vec<TraitMethodSig> {
+        fn collect_type_names(ty: &dyn Type, names: &mut HashSet<String>) {
+            if let Some(generic) = ty.as_type_any().downcast_ref::<GenericType>() {
+                for argument in generic.get_type_args() {
+                    collect_type_names(argument.as_ref(), names);
+                }
+            } else if let Some(array) = ty.as_type_any().downcast_ref::<ArrayType>() {
+                collect_type_names(array.get_element_type(), names);
+            } else if let Some(nullable) = ty.as_type_any().downcast_ref::<NullableType>() {
+                collect_type_names(nullable.get_inner_type(), names);
+            } else if let Some(pointer) = ty.as_type_any().downcast_ref::<PointerType>() {
+                collect_type_names(pointer.get_pointee(), names);
+            } else if let Some(reference) = ty.as_type_any().downcast_ref::<ReferenceType>() {
+                collect_type_names(reference.get_referent(), names);
+            } else if let Some(function) = ty.as_type_any().downcast_ref::<FunctionType>() {
+                for parameter in function.get_param_types() {
+                    collect_type_names(parameter, names);
+                }
+                if let Some(return_type) = function.get_return_type() {
+                    collect_type_names(return_type, names);
+                }
+            } else {
+                names.insert(ty.get_name().to_string());
+            }
+        }
+
+        let previous_generic_params = self.current_generic_params.clone();
+        self.current_generic_params = trait_def.get_generic_params().clone();
+        let mut signature_type_names = HashSet::new();
+        for method in trait_def.get_methods() {
+            for parameter in &method.parameters {
+                if let Some(ty) = parameter.get_type() {
+                    collect_type_names(ty, &mut signature_type_names);
+                }
+            }
+            if let Some(ty) = method.return_type.as_deref() {
+                collect_type_names(ty, &mut signature_type_names);
+            }
+        }
+        for name in signature_type_names {
+            if !self.current_generic_params.contains(&name) {
+                self.current_generic_params.push(name);
+            }
+        }
+        let methods = trait_def
+            .get_methods()
+            .iter()
+            .map(|method| {
+                let has_self = method
+                    .parameters
+                    .first()
+                    .is_some_and(|parameter| parameter.get_name() == "self");
+                let parameters = method
+                    .parameters
+                    .iter()
+                    .skip(usize::from(has_self))
+                    .map(|parameter| self.get_data_type_from_ast(parameter.get_type()))
+                    .collect();
+                TraitMethodSig {
+                    name: method.name.clone(),
+                    param_count: method.parameters.len(),
+                    dynamic: Attribute::has_attr(&method.attributes, "dynamic"),
+                    parameters,
+                    return_type: self.get_data_type_from_ast(method.return_type.as_deref()),
+                }
+            })
+            .collect();
+        self.current_generic_params = previous_generic_params;
+        methods
+    }
+
+    fn register_generic_bound_methods(&mut self, bounds: &[(String, Vec<String>)]) {
+        for (type_param, trait_names) in bounds {
+            for trait_name in trait_names {
+                let Some(trait_info) = self.lookup_trait(trait_name) else {
+                    self.error(&format!(
+                        "Trait '{}' in generic bound for '{}' is not defined",
+                        trait_name, type_param
+                    ));
+                    continue;
+                };
+                let trait_args = parse_generic_type_arguments(trait_name)
+                    .into_iter()
+                    .map(|name| parse_data_type_name(&name))
+                    .collect::<Vec<_>>();
+                let trait_bindings = trait_info
+                    .generic_params
+                    .iter()
+                    .cloned()
+                    .zip(trait_args)
+                    .collect::<HashMap<_, _>>();
+
+                for method in &trait_info.methods {
+                    let parameters = method
+                        .parameters
+                        .iter()
+                        .map(|parameter| self.substitute_generic_types(parameter, &trait_bindings))
+                        .collect();
+                    let return_type =
+                        self.substitute_generic_types(&method.return_type, &trait_bindings);
+                    let signature = DataType::Function {
+                        parameters,
+                        return_type: Box::new(return_type.clone()),
+                    };
+                    self.env
+                        .declare_function(&method.name, &return_type, type_param);
+                    self.current_bound_method_signatures
+                        .insert(format!("{}::{}", type_param, method.name), signature);
+                }
+            }
+        }
+    }
+
+    fn generic_struct_arguments(&self, name: &str) -> Vec<DataType> {
+        if let Some(arguments) = self.generic_struct_args.get(name) {
+            return arguments.clone();
+        }
+        parse_generic_type_arguments(name)
+            .iter()
+            .map(|argument| parse_data_type_name(argument))
+            .collect()
+    }
+
+    fn validate_generic_bound_checks(&mut self) {
+        let checks = std::mem::take(&mut self.pending_generic_bound_checks);
+        for (actual_type, trait_name, line) in checks {
+            let actual_base = match &actual_type {
+                DataType::Struct(name) => name.split('<').next().unwrap_or(name).to_string(),
+                _ => actual_type.to_string(),
+            };
+            let has_impl = self
+                .pending_trait_impls
+                .iter()
+                .any(|(impl_type, impl_trait, _)| {
+                    let impl_base = impl_type.split('<').next().unwrap_or(impl_type);
+                    impl_base == actual_base.as_str()
+                        && self.lookup_trait(impl_trait).is_some_and(|info| {
+                            info.name == trait_name
+                                || info.name.rsplit("::").next() == trait_name.rsplit("::").next()
+                        })
+                });
+            if !has_impl {
+                self.error_at(
+                    line,
+                    1,
+                    &format!(
+                        "Type '{}' does not implement trait '{}'",
+                        actual_type, trait_name
+                    ),
+                );
+            }
+        }
+    }
+
     /// After all modules are loaded, validate that `impl Trait for Type` blocks
     /// provide all required trait methods.
     fn validate_trait_impls(&mut self) {
-        let pending: Vec<_> = std::mem::take(&mut self.pending_trait_impls);
+        let pending = self.pending_trait_impls.clone();
         for (struct_name, trait_name, impl_methods) in &pending {
             let trait_info = match self.lookup_trait(trait_name) {
                 Some(t) => t,
@@ -373,6 +604,7 @@ impl SemanticAnalyzer {
                 }
             }
         }
+        self.validate_generic_bound_checks();
     }
 
     pub fn set_main_file(&mut self, file_path: &str) {
@@ -488,9 +720,6 @@ impl SemanticAnalyzer {
         // Register standard traits (hardcoded fallback in case trait.gbl doesn't load)
         self.register_std_traits();
 
-        // Validate all `impl Trait for Type` blocks after all modules loaded
-        self.validate_trait_impls();
-
         // Pre-declare top-level signatures of the main program so that forward
         // references between sibling definitions resolve (e.g. math::trunc
         // calling math::floor which is declared further down the file). Loaded
@@ -506,6 +735,7 @@ impl SemanticAnalyzer {
 
         // Clear impl_methods so that program.accept(self) can freshly register method bodies
         program.accept(self);
+        self.validate_trait_impls();
 
         if self.has_error {
             self.print_errors();
@@ -758,15 +988,7 @@ impl SemanticAnalyzer {
             } else if let Some(enum_def) = stmt.as_any().downcast_ref::<EnumDefinition>() {
                 self.visit_enum_definition(enum_def);
             } else if let Some(trait_def) = stmt.as_any().downcast_ref::<TraitDefinition>() {
-                let methods: Vec<TraitMethodSig> = trait_def
-                    .get_methods()
-                    .iter()
-                    .map(|m| TraitMethodSig {
-                        name: m.name.clone(),
-                        param_count: m.parameters.len(),
-                        dynamic: Attribute::has_attr(&m.attributes, "dynamic"),
-                    })
-                    .collect();
+                let methods = self.trait_method_signatures(trait_def);
                 self.trait_defs.insert(
                     trait_def.get_name().to_string(),
                     TraitDefInfo {
@@ -1073,6 +1295,14 @@ impl SemanticAnalyzer {
             name.to_string(),
             (func.get_generic_params().clone(), param_types, return_type),
         );
+        self.generic_function_bounds
+            .insert(name.to_string(), func.get_generic_bounds().to_vec());
+        if !self.current_module.is_empty() {
+            self.generic_function_bounds.insert(
+                format!("{}::{}", self.current_module, name),
+                func.get_generic_bounds().to_vec(),
+            );
+        }
     }
 
     /// Resolve the concrete return type of a top-level generic call by unifying
@@ -1095,12 +1325,7 @@ impl SemanticAnalyzer {
             return None;
         }
 
-        let mut bindings: HashMap<String, DataType> = HashMap::new();
-        for (i, arg_ty) in arg_types.iter().enumerate() {
-            if let Some(pattern) = param_types.get(i) {
-                self.unify_generic_pattern(pattern, arg_ty, &mut bindings);
-            }
-        }
+        let bindings = self.generic_call_bindings(param_types, generic_params, arg_types)?;
 
         // Every generic parameter must be bound to a concrete type; otherwise
         // the fallback return type is used instead.
@@ -1111,6 +1336,77 @@ impl SemanticAnalyzer {
         }
 
         Some(self.substitute_generic_types(return_type, &bindings))
+    }
+
+    fn generic_call_bindings(
+        &self,
+        param_types: &[DataType],
+        generic_params: &[String],
+        arg_types: &[DataType],
+    ) -> Option<HashMap<String, DataType>> {
+        let mut bindings = HashMap::new();
+        for (pattern, actual) in param_types.iter().zip(arg_types) {
+            self.unify_generic_pattern(pattern, actual, &mut bindings);
+        }
+        generic_params
+            .iter()
+            .all(|param| bindings.contains_key(param))
+            .then_some(bindings)
+    }
+
+    fn validate_generic_bounds_for_call(
+        &mut self,
+        full_name: &str,
+        func_name: &str,
+        arg_types: &[DataType],
+    ) {
+        let Some(bounds) = self
+            .generic_function_bounds
+            .get(full_name)
+            .or_else(|| self.generic_function_bounds.get(func_name))
+            .cloned()
+        else {
+            return;
+        };
+        let Some((generic_params, param_types, _)) = self
+            .generic_signatures
+            .get(full_name)
+            .or_else(|| self.generic_signatures.get(func_name))
+        else {
+            return;
+        };
+        let Some(bindings) = self.generic_call_bindings(param_types, generic_params, arg_types)
+        else {
+            return;
+        };
+
+        for (type_param, traits) in bounds {
+            let Some(actual_type) = bindings.get(&type_param).cloned() else {
+                continue;
+            };
+            for trait_name in traits {
+                let inherited_bound = match &actual_type {
+                    DataType::Struct(name) if self.current_generic_params.contains(name) => self
+                        .current_generic_bounds
+                        .get(name)
+                        .is_some_and(|existing| {
+                            existing.iter().any(|existing_trait| {
+                                self.lookup_trait(existing_trait)
+                                    .zip(self.lookup_trait(&trait_name))
+                                    .is_some_and(|(a, b)| a.name == b.name)
+                            })
+                        }),
+                    _ => false,
+                };
+                if !inherited_bound {
+                    self.pending_generic_bound_checks.push((
+                        actual_type.clone(),
+                        trait_name,
+                        self.current_error_line,
+                    ));
+                }
+            }
+        }
     }
 
     /// Unify a generic parameter type (`pattern`) with an actual argument type,
@@ -1124,6 +1420,27 @@ impl SemanticAnalyzer {
     ) {
         match pattern {
             DataType::Struct(name) => {
+                let pattern_args = parse_generic_type_arguments(name);
+                if !pattern_args.is_empty() {
+                    if let DataType::Struct(actual_name) = actual {
+                        let pattern_base = name.split('<').next().unwrap_or(name);
+                        let actual_base = actual_name.split('<').next().unwrap_or(actual_name);
+                        let actual_args = parse_generic_type_arguments(actual_name);
+                        if pattern_base == actual_base && pattern_args.len() == actual_args.len() {
+                            for (pattern_arg, actual_arg) in
+                                pattern_args.iter().zip(actual_args.iter())
+                            {
+                                self.unify_generic_pattern(
+                                    &parse_data_type_name(pattern_arg),
+                                    &parse_data_type_name(actual_arg),
+                                    bindings,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
                 // Treat a bare `Struct(name)` as a generic parameter placeholder
                 // rather than a concrete struct type, and bind it to the actual
                 // argument type. Unknown/None actual types don't carry usable
@@ -1817,15 +2134,7 @@ impl SemanticAnalyzer {
                 declared_structs.push(enum_def.get_name().to_string());
             } else if let Some(trait_def) = stmt.as_any().downcast_ref::<TraitDefinition>() {
                 // Register trait definition for `impl Trait for Type` validation
-                let methods: Vec<TraitMethodSig> = trait_def
-                    .get_methods()
-                    .iter()
-                    .map(|m| TraitMethodSig {
-                        name: m.name.clone(),
-                        param_count: m.parameters.len(),
-                        dynamic: Attribute::has_attr(&m.attributes, "dynamic"),
-                    })
-                    .collect();
+                let methods = self.trait_method_signatures(trait_def);
                 self.trait_defs.insert(
                     trait_def.get_name().to_string(),
                     TraitDefInfo {
@@ -1942,14 +2251,16 @@ impl SemanticAnalyzer {
     }
 }
 
+
+
 impl Default for SemanticAnalyzer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[path = "semantic_analyzer/visitor.rs"]
-mod visitor;
+
+
 
 // These tests are for macOS and will not be used unless something went wrong with macOS
 #[cfg(test)]
@@ -1977,7 +2288,6 @@ mod tests {
         assert!(analyzer.platform_matches(&windows));
     }
 
-    #[test]
     #[test]
     fn unknown_attribute_warns_but_passes_analysis() {
         let source = r#"
@@ -2113,6 +2423,182 @@ mod tests {
             "semantic analysis failed: {:?}",
             analyzer.structured_errors
         );
+    }
+
+    #[test]
+    fn try_operator_preserves_result_output_type_and_validates_error_type() {
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.current_function = "caller".to_string();
+        analyzer.current_function_return_type = DataType::Struct("Result<float, str>".to_string());
+        analyzer.generic_struct_args.insert(
+            "Result<int, str>".to_string(),
+            vec![DataType::Int, DataType::Str],
+        );
+        analyzer.env.declare_variable(
+            "result",
+            &DataType::Struct("Result<int, str>".to_string()),
+            false,
+        );
+        let expression = TryOperator::new(Some(Box::new(Identifier::new("result"))));
+        expression.accept(&mut analyzer);
+        assert_eq!(analyzer.get_current_type(), DataType::Int);
+
+        analyzer.type_stack.clear();
+        analyzer.current_function_return_type = DataType::Struct("Result<float, int>".to_string());
+        expression.accept(&mut analyzer);
+        assert!(analyzer.has_errors());
+        assert!(
+            analyzer
+                .get_errors()
+                .iter()
+                .any(|error| error.contains("error type 'str' is incompatible"))
+        );
+    }
+
+    #[test]
+    fn try_operator_requires_result_return_context() {
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.current_function = "caller".to_string();
+        analyzer.current_function_return_type = DataType::Int;
+        analyzer.generic_struct_args.insert(
+            "Result<int, str>".to_string(),
+            vec![DataType::Int, DataType::Str],
+        );
+        analyzer.env.declare_variable(
+            "result",
+            &DataType::Struct("Result<int, str>".to_string()),
+            false,
+        );
+
+        TryOperator::new(Some(Box::new(Identifier::new("result")))).accept(&mut analyzer);
+        assert!(analyzer.has_errors());
+        assert!(
+            analyzer
+                .get_errors()
+                .iter()
+                .any(|error| error.contains("only be used in a function returning Result"))
+        );
+    }
+
+    #[test]
+    fn try_operator_checks_generic_result_payloads_from_source_types() {
+        let source = r#"
+            import result;
+            struct Widget {}
+            func load_widget(): Result<Widget, str> {
+                Result::Ok(Widget())
+            }
+            func caller(): Result<Widget, str> {
+                var widget: Widget = load_widget()?;
+                Result::Ok(widget)
+            }
+        "#;
+        let mut builder = AstBuilder::new(Lexer::new(source.to_string()));
+        let program = builder.build().expect("expected AST");
+        assert!(!builder.has_error(), "{:?}", builder.get_error_message());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_main_file("test.gbl");
+        analyzer.set_lib_paths(vec![format!(
+            "{}/../../std",
+            env!("CARGO_MANIFEST_DIR").replace('\\', "/")
+        )]);
+        assert!(
+            analyzer.analyze(&program),
+            "semantic analysis failed: {:?}",
+            analyzer.structured_errors
+        );
+
+        let invalid_source = source.replace(
+            "func caller(): Result<Widget, str>",
+            "func caller(): Result<Widget, int>",
+        );
+        let mut builder = AstBuilder::new(Lexer::new(invalid_source.to_string()));
+        let program = builder.build().expect("expected AST");
+        assert!(!builder.has_error(), "{:?}", builder.get_error_message());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_main_file("test.gbl");
+        analyzer.set_lib_paths(vec![format!(
+            "{}/../../std",
+            env!("CARGO_MANIFEST_DIR").replace('\\', "/")
+        )]);
+        assert!(!analyzer.analyze(&program));
+        assert!(analyzer.structured_errors.iter().any(|(_, _, message)| {
+            message.contains("error type 'str' is incompatible with the function error type 'int'")
+        }));
+    }
+
+    #[test]
+    fn parser_retains_function_trait_bounds() {
+        let source = "func use<T: Display + Debug>(value: T): int { 1 }";
+        let mut builder = AstBuilder::new(Lexer::new(source.to_string()));
+        let program = builder.build().expect("expected AST");
+        assert!(!builder.has_error(), "{:?}", builder.get_error_message());
+        let function = program
+            .get_statements()
+            .first()
+            .and_then(|statement| statement.as_any().downcast_ref::<Function>())
+            .expect("expected generic function");
+        assert_eq!(function.get_generic_params(), &["T"]);
+        assert_eq!(
+            function.get_generic_bounds(),
+            &[(
+                "T".to_string(),
+                vec!["Display".to_string(), "Debug".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn generic_trait_bounds_expose_methods_and_require_an_impl() {
+        let source = r#"
+            trait Measure {
+                func measure(self): int
+            }
+            struct Item {}
+            struct Other {}
+            impl Measure for Item {
+                func measure(self): int { 1 }
+            }
+            func measure_value<T: Measure>(item: T): int {
+                item.measure()
+            }
+            func main(): int {
+                measure_value(Item())
+            }
+        "#;
+        let mut builder = AstBuilder::new(Lexer::new(source.to_string()));
+        let program = builder.build().expect("expected AST");
+        assert!(!builder.has_error(), "{:?}", builder.get_error_message());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_main_file("test.gbl");
+        analyzer.set_lib_paths(vec![format!(
+            "{}/../../std",
+            env!("CARGO_MANIFEST_DIR").replace('\\', "/")
+        )]);
+        assert!(
+            analyzer.analyze(&program),
+            "semantic analysis failed: {:?}",
+            analyzer.structured_errors
+        );
+
+        let invalid_source = source.replace("measure_value(Item())", "measure_value(Other())");
+        let mut builder = AstBuilder::new(Lexer::new(invalid_source.to_string()));
+        let program = builder.build().expect("expected AST");
+        assert!(!builder.has_error(), "{:?}", builder.get_error_message());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_main_file("test.gbl");
+        analyzer.set_lib_paths(vec![format!(
+            "{}/../../std",
+            env!("CARGO_MANIFEST_DIR").replace('\\', "/")
+        )]);
+        assert!(!analyzer.analyze(&program));
+        assert!(analyzer.structured_errors.iter().any(|(_, _, message)| {
+            message.contains("Type 'Other' does not implement trait 'Measure'")
+        }));
     }
 
     // // Regression test for the macOS CI failure on `test_ffi_variadic`:

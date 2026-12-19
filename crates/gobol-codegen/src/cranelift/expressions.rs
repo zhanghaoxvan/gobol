@@ -1,8 +1,4 @@
-
-
 use super::*;
-
-
 
 impl CraneliftBackend {
     // ==================== expressions ====================
@@ -15,6 +11,9 @@ impl CraneliftBackend {
         match expr {
             IRExpr::Literal(lit) => Ok(self.translate_literal(bcx, lit)),
             IRExpr::Variable(name) => {
+                if let Some(value) = self.translate_nullary_enum_variant(bcx, name)? {
+                    return Ok(value);
+                }
                 // Module-level mutable `var` global: read from shared slot.
                 if self.global_vars.contains_key(name) {
                     return Ok(self.translate_global_read(bcx, name));
@@ -337,6 +336,12 @@ impl CraneliftBackend {
         func: &str,
         args: &[IRExpr],
     ) -> Result<ir::Value, String> {
+        if args.is_empty()
+            && let Some(value) = self.translate_nullary_enum_variant(bcx, func)?
+        {
+            return Ok(value);
+        }
+
         if let Some(rt) = builtin_runtime(func) {
             return Ok(self.translate_runtime_call(bcx, rt, args, func));
         }
@@ -381,7 +386,8 @@ impl CraneliftBackend {
                         for (arg, value) in args.iter().zip(payload_args.iter_mut()) {
                             match self.type_resolver.infer_type(arg) {
                                 DataType::Float
-                                    if bcx.func.dfg.value_type(*value) == types::F64 =>
+                                    if self.type_resolver.is_generic_enum(struct_name)
+                                        && bcx.func.dfg.value_type(*value) == types::F64 =>
                                 {
                                     *value =
                                         bcx.ins().bitcast(types::I64, MemFlagsData::new(), *value);
@@ -421,6 +427,34 @@ impl CraneliftBackend {
         }
 
         self.translate_call_with_args(bcx, func, &arg_vals)
+    }
+
+    fn translate_nullary_enum_variant(
+        &mut self,
+        bcx: &mut FunctionBuilder,
+        name: &str,
+    ) -> Result<Option<ir::Value>, String> {
+        let variant_name = name.rsplit_once("::").map(|(owner, variant)| {
+            format!("{}::{}", owner.split('<').next().unwrap_or(owner), variant)
+        });
+        let Some((enum_name, tag)) = variant_name
+            .as_deref()
+            .and_then(|variant| self.enum_variants.get(variant))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let size = self.type_resolver.struct_size(&enum_name);
+        let size_val = bcx.ins().iconst(types::I64, size);
+        let alloc_fn = if self.alloc_uses_no_gc(&enum_name) {
+            "gobol_alloc"
+        } else {
+            "gobol_gc_alloc"
+        };
+        let value = self.call_runtime(bcx, alloc_fn, &[size_val]);
+        let tag_value = bcx.ins().iconst(types::I64, tag);
+        self.call_runtime(bcx, "gobol_mem_store", &[value, tag_value]);
+        Ok(Some(value))
     }
 
     /// Resolve a function name to its linker symbol, looking up both the

@@ -114,7 +114,7 @@ Grape is the package manager for Gobol, similar to Cargo.
 Grape 是 Gobol 的包管理器，类似于 Cargo。
 
 ```bash
-# Initialize a new project / 初始化新项目
+# Initialize a new project (creates src/main.gbl) / 初始化新项目（创建 src/main.gbl）
 grape init
 
 # Add a dependency (replace with a real GitHub repository and tag)
@@ -146,6 +146,20 @@ grape clean
 # Show help / 显示帮助
 grape help
 ```
+
+For local development, a dependency can point to another Gobol project:
+
+```toml
+[dependencies]
+http = { path = "../http" }
+```
+
+Relative paths are resolved from the directory containing `grape.toml`.
+Grape and the LSP search both the dependency root and its `src/` directory, so
+a module such as `src/http.gbl` can be imported with `import http;`. Gobol also
+adds `src/` when a project root is supplied with `--lib-path`. Modules placed
+directly in the dependency root remain supported. Path dependencies are
+compiled from source and are not copied into `lib/`.
 
 Like Cargo, all compilation-local data lives under the project root `target/`:
 build artifacts (`target/{triple}/{debug|release}/`), intermediate object files
@@ -199,13 +213,13 @@ Create a new project:
 grape init
 ```
 
-This will generate a `grape.toml` and a `main.gbl` entry file.
+This will generate a `grape.toml` and a `src/main.gbl` entry file.
 
-这会生成 `grape.toml` 和一个 `main.gbl` 入口文件。
+这会生成 `grape.toml` 和一个 `src/main.gbl` 入口文件。
 
-Edit `main.gbl`:
+Edit `src/main.gbl`:
 
-编辑 `main.gbl`：
+编辑 `src/main.gbl`：
 
 ```gobol
 func main() {

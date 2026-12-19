@@ -16,6 +16,42 @@ fn init_creates_project_scaffold() {
 }
 
 #[test]
+fn run_imports_a_local_path_dependency_from_src() {
+    let dir = init_project("path_dependency");
+    let dependency = dir.join("local-http");
+    fs::create_dir_all(dependency.join("src")).expect("create local dependency source dir");
+    fs::write(
+        dependency.join("grape.toml"),
+        "[project]\nname = \"local-http\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write local dependency manifest");
+    fs::write(
+        dependency.join("src").join("http.gbl"),
+        "func answer(): int {\n    return 42;\n}\n",
+    )
+    .expect("write local dependency module");
+    fs::write(
+        dir.join("grape.toml"),
+        "[project]\nname = \"path_dependency\"\nversion = \"0.1.0\"\nentry = \"src/main.gbl\"\n\n[dependencies]\nhttp = { path = \"local-http\" }\n",
+    )
+    .expect("write path dependency to app manifest");
+    fs::write(
+        dir.join("src").join("main.gbl"),
+        "import http;\n\nfunc main() {\n    io::println(http::answer());\n}\n",
+    )
+    .expect("write app entry that imports the local module");
+
+    let output = run_grape(&dir, &["run"]);
+    assert_success(&output, "grape run with a local path dependency");
+    assert!(
+        stdout_of(&output).contains("42"),
+        "the app should call the local dependency: {}",
+        stdout_of(&output)
+    );
+    cleanup(&dir);
+}
+
+#[test]
 fn version_flag_prints_the_binding_version() {
     let dir = init_project("version");
     let output = run_grape(&dir, &["--version"]);
@@ -95,10 +131,10 @@ fn run_builds_and_executes_the_program() {
 fn run_forwards_program_args_after_the_separator() {
     let dir: PathBuf = init_project("run_args");
     fs::write(
-        dir.join("main.gbl"),
+        dir.join("src").join("main.gbl"),
         "import std::args;\n\nfunc main() {\n    io::println(args::argv(1));\n}\n",
     )
-    .expect("write args-aware main.gbl");
+    .expect("write args-aware src/main.gbl");
 
     let output = run_grape(&dir, &["run", "--", "hello", "world"]);
     assert_success(&output, "grape run -- hello world");

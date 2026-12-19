@@ -1,18 +1,12 @@
 #![allow(dead_code)]
 
-
 use crate::ast::*;
-
 
 use crate::error::ErrorFormatter;
 
-
 use crate::lexer::Lexer;
 
-
 use crate::token::{Token, TokenType};
-
-
 
 pub struct AstBuilder {
     tokens: Vec<Token>,
@@ -37,8 +31,6 @@ pub struct AstBuilder {
     /// defeat relative resolution).
     inject_prelude: bool,
 }
-
-
 
 impl AstBuilder {
     pub fn new(mut lexer: Lexer) -> Self {
@@ -844,6 +836,26 @@ impl AstBuilder {
         }
     }
 
+    fn parse_impl_trait_args(&mut self) -> Option<Vec<String>> {
+        if !self.match_value("<") {
+            return None;
+        }
+
+        self.advance();
+        let mut args = Vec::new();
+        loop {
+            let arg = self.parse_type()?;
+            args.push(type_signature(arg.as_ref()));
+            if self.match_value(",") {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.consume_value(">", "Expected '>' closing trait generic arguments");
+        Some(args)
+    }
+
     fn parse_struct_definition(&mut self, attrs: Vec<Attribute>) -> Option<Box<dyn Statement>> {
         self.advance(); // consume 'struct'
 
@@ -934,7 +946,7 @@ impl AstBuilder {
         };
 
         // 3. 解析 trait 的泛型: impl New<T> for ...
-        let trait_generic_params = self.try_parse_generic_args();
+        let trait_generic_params = self.parse_impl_trait_args();
 
         // 4. 检查 for 关键字，区分 impl Trait for Type 还是 impl Type
         let (struct_name, trait_name) =
@@ -3058,9 +3070,21 @@ impl AstBuilder {
     }
 }
 
-
-
 // Helpers out of the AST builder
+
+fn type_signature(ty: &dyn Type) -> String {
+    if let Some(generic) = ty.as_type_any().downcast_ref::<GenericType>() {
+        let args = generic
+            .get_type_args()
+            .iter()
+            .map(|arg| type_signature(arg.as_ref()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{}<{args}>", generic.get_base_name())
+    } else {
+        ty.get_name().to_string()
+    }
+}
 
 fn as_number(expr: &Box<dyn Expression>) -> Option<f64> {
     expr.as_any()

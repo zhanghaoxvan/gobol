@@ -65,9 +65,16 @@ func test_bind_dual_stack(): bool {
 }
 
 func test_keepalive(): bool {
+    var listener = match TcpListener::bind("127.0.0.1", 18080, 128, false) {
+        Ok(l) => l,
+        Err(_) => return false
+    };
     var conn = match TcpStream::connect("127.0.0.1", 18080, 5000) {
         Ok(c) => c,
-        Err(_) => return true
+        Err(_) => {
+            listener.close();
+            return false
+        }
     };
     var result = conn.set_keepalive(true, 30, 10, 3);
     var ok = match result {
@@ -75,6 +82,7 @@ func test_keepalive(): bool {
         Err(_) => false
     };
     conn.close();
+    listener.close();
     ok
 }
 

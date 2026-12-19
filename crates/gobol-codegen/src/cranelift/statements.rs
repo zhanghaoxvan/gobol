@@ -93,13 +93,17 @@ impl CraneliftBackend {
             }
             IRStmt::Return(Some(e)) => {
                 let v = self.translate_expr(bcx, e)?;
-                let v =
-                    self.coerce(bcx, v, &self.type_resolver.infer_type(e), &self.return_type)?;
-                let ret_ty = self
-                    .data_type_to_clif(&self.return_type)
-                    .unwrap_or(types::I64);
-                let v = self.bitcast_to(bcx, v, ret_ty);
-                bcx.ins().return_(&[v]);
+                if matches!(self.return_type, DataType::None_) {
+                    bcx.ins().return_(&[]);
+                } else {
+                    let v =
+                        self.coerce(bcx, v, &self.type_resolver.infer_type(e), &self.return_type)?;
+                    let ret_ty = self
+                        .data_type_to_clif(&self.return_type)
+                        .unwrap_or(types::I64);
+                    let v = self.bitcast_to(bcx, v, ret_ty);
+                    bcx.ins().return_(&[v]);
+                }
                 self.diverged = true;
             }
             IRStmt::If {
@@ -175,7 +179,8 @@ impl CraneliftBackend {
 
         bcx.switch_to_block(then_b);
         self.diverged = false;
-        self.translate_block(bcx, then_block)?;
+        let then_block = self.resolve_enum_match_arm(cond, then_block);
+        self.translate_block(bcx, &then_block)?;
         let then_diverged = self.diverged;
         if !then_diverged {
             bcx.ins().jump(merge_b, &[]);
@@ -202,6 +207,84 @@ impl CraneliftBackend {
             self.diverged = false;
         }
         Ok(())
+    }
+
+    fn resolve_enum_match_arm(&self, cond: &IRExpr, block: &IRBlock) -> IRBlock {
+        let IRExpr::Binary { op, left, right } = cond else {
+            return block.clone();
+        };
+        if op != "==" {
+            return block.clone();
+        }
+
+        let (tag_access, tag) =
+            match (left.as_ref(), right.as_ref()) {
+                (
+                    access @ IRExpr::MemberAccess { member, .. },
+                    IRExpr::Literal(LitValue::Int(tag)),
+                ) if member == "_tag" => (access, *tag),
+                (
+                    IRExpr::Literal(LitValue::Int(tag)),
+                    access @ IRExpr::MemberAccess { member, .. },
+                ) if member == "_tag" => (access, *tag),
+                _ => return block.clone(),
+            };
+        let IRExpr::MemberAccess {
+            object: match_object,
+            ..
+        } = tag_access
+        else {
+            return block.clone();
+        };
+        let IRExpr::Variable(match_name) = match_object.as_ref() else {
+            return block.clone();
+        };
+        let enum_type = self.type_resolver.infer_type(match_object);
+        let DataType::Struct(enum_name) = &enum_type else {
+            return block.clone();
+        };
+        let enum_base = enum_name.split('<').next().unwrap_or(enum_name);
+        let Some((variant_function, _)) = self
+            .enum_variants
+            .iter()
+            .find(|(_, (owner, variant_tag))| owner == enum_base && *variant_tag == tag)
+        else {
+            return block.clone();
+        };
+        let Some(DataType::Function { parameters, .. }) =
+            self.type_resolver.func_signature(variant_function)
+        else {
+            return block.clone();
+        };
+
+        let mut resolved_block = block.clone();
+        for statement in &mut resolved_block.statements {
+            let IRStmt::Declaration {
+                ty,
+                init: Some(IRExpr::MemberAccess { object, member }),
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            if !matches!(object.as_ref(), IRExpr::Variable(name) if name == match_name) {
+                continue;
+            }
+            let Some(payload_index) = member
+                .strip_prefix('_')
+                .and_then(|index| index.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let Some(payload_type) = parameters.get(payload_index + 1) else {
+                continue;
+            };
+            *ty = self
+                .type_resolver
+                .generic_enum_payload_type(payload_type, &enum_type)
+                .unwrap_or_else(|| payload_type.clone());
+        }
+        resolved_block
     }
 
     pub(super) fn translate_while(

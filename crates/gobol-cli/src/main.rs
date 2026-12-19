@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const MODULE_IR_CACHE_VERSION: u32 = 21;
+const MODULE_IR_CACHE_VERSION: u32 = 23;
 
 #[derive(Serialize, Deserialize)]
 struct ModuleIrCache {
@@ -188,6 +188,19 @@ fn resolve_module_file(
         }
     }
     None
+}
+
+fn append_source_directories(lib_paths: &mut Vec<String>) {
+    let roots = lib_paths.clone();
+    for root in roots {
+        let source_dir = Path::new(&root).join("src");
+        if source_dir.is_dir()
+            && let Some(source_dir) = source_dir.to_str()
+            && !lib_paths.iter().any(|path| path == source_dir)
+        {
+            lib_paths.push(source_dir.to_string());
+        }
+    }
 }
 
 fn find_runtime_c(lib_paths: &[String]) -> Option<PathBuf> {
@@ -558,6 +571,8 @@ fn main() {
             append_install_lib_paths(&mut lib_paths, Path::new(&install_dir));
         }
     }
+
+    append_source_directories(&mut lib_paths);
 
     if is_verbose {
         println!("Library paths: {:?}", lib_paths);
@@ -969,11 +984,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        MODULE_IR_CACHE_VERSION, ModuleIrCache, append_install_lib_paths, module_cache_path,
-        module_fingerprint, read_module_ir_cache, write_module_ir_cache,
+        MODULE_IR_CACHE_VERSION, ModuleIrCache, append_install_lib_paths,
+        append_source_directories, module_cache_path, module_fingerprint, read_module_ir_cache,
+        resolve_module_file, write_module_ir_cache,
     };
     use gobol_cli::ir::GobolIR;
     use std::{env, fs, process};
+
+    #[test]
+    fn module_resolution_derives_src_from_a_library_root() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("gobol-module-src-{}-{unique}", process::id()));
+        let source_dir = root.join("src");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("http.gbl"), "func get(): str { \"ok\" }\n").unwrap();
+
+        let mut lib_paths = vec![root.to_string_lossy().to_string()];
+        append_source_directories(&mut lib_paths);
+        assert_eq!(
+            resolve_module_file(&["http".to_string()], &lib_paths, ""),
+            Some(source_dir.join("http.gbl").to_string_lossy().to_string())
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn install_lib_paths_find_current_and_legacy_std_layouts() {

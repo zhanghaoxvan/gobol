@@ -1,18 +1,11 @@
-
-
 // ir.rs
 use crate::ast::*;
 
-
 use crate::environment::DataType;
-
 
 use serde::{Deserialize, Serialize};
 
-
 use std::collections::{HashMap, HashSet};
-
-
 
 // ==================== IR 数据结构 ====================
 
@@ -26,8 +19,6 @@ pub struct GobolIR {
     /// functions. Each entry is (name, type, initializer).
     pub globals: Vec<(String, DataType, Option<IRExpr>)>,
 }
-
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRFunction {
@@ -47,15 +38,11 @@ pub struct IRFunction {
     pub is_variadic: bool,
 }
 
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRParam {
     pub name: String,
     pub ty: DataType,
 }
-
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRStruct {
@@ -66,15 +53,11 @@ pub struct IRStruct {
     pub attributes: Vec<Attribute>,
 }
 
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRField {
     pub name: String,
     pub ty: DataType,
 }
-
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRImpl {
@@ -85,14 +68,10 @@ pub struct IRImpl {
     pub attributes: Vec<Attribute>,
 }
 
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IRBlock {
     pub statements: Vec<IRStmt>,
 }
-
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IRStmt {
@@ -136,8 +115,6 @@ pub enum IRStmt {
         body: IRBlock,
     },
 }
-
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IRExpr {
@@ -199,8 +176,6 @@ pub enum IRExpr {
     None,
 }
 
-
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LitValue {
     Int(i64),
@@ -210,8 +185,6 @@ pub enum LitValue {
     Str(String),
     None,
 }
-
-
 
 // ==================== IR 构建器 ====================
 
@@ -261,8 +234,6 @@ pub struct IRBuilder {
     globals: Vec<(String, DataType, Option<IRExpr>)>,
     target: String,
 }
-
-
 
 impl IRBuilder {
     pub fn new() -> Self {
@@ -1761,15 +1732,11 @@ impl IRBuilder {
     }
 }
 
-
-
 impl Default for IRBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
-
-
 
 // ==================== AstVisitor 实现 ====================
 
@@ -1892,7 +1859,7 @@ impl AstVisitor for IRBuilder {
                 });
                 params.push(IRParam {
                     name: payload_name,
-                    ty: DataType::Int,
+                    ty: payload_types[payload_index].clone(),
                 });
             }
 
@@ -3135,6 +3102,7 @@ impl AstVisitor for IRBuilder {
         // 构建字符串拼接表达式
         let mut expr = IRExpr::Literal(LitValue::Str(String::new()));
         let mut last_pos = 0;
+        let template_bytes = template.as_bytes();
 
         for var in vars {
             let pos = var.pos_in_value as usize;
@@ -3165,12 +3133,11 @@ impl AstVisitor for IRBuilder {
             last_pos = pos + 1; // 跳过 {
             // 找到 }
             let mut depth = 0;
-            let chars: Vec<char> = template.chars().collect();
             let mut i = pos;
-            while i < chars.len() {
-                if chars[i] == '{' {
+            while i < template_bytes.len() {
+                if template_bytes[i] == b'{' {
                     depth += 1;
-                } else if chars[i] == '}' {
+                } else if template_bytes[i] == b'}' {
                     depth -= 1;
                     if depth == 0 {
                         last_pos = i + 1;
@@ -3250,8 +3217,6 @@ impl AstVisitor for IRBuilder {
     fn visit_export_statement(&mut self, _node: &ExportStatement) {}
 }
 
-
-
 // ==================== 自由变量收集器（Lambda 捕获分析） ====================
 
 /// Walk a block and collect free variable names (identifiers not bound by
@@ -3269,8 +3234,6 @@ fn collect_free_vars_from_block(
         collect_free_vars_from_stmt(stmt.as_ref(), &mut local_bound, free);
     }
 }
-
-
 
 fn collect_free_vars_from_stmt(
     stmt: &dyn Statement,
@@ -3340,8 +3303,6 @@ fn collect_free_vars_from_stmt(
         collect_free_vars_from_expr(m.as_expression(), bound, free);
     }
 }
-
-
 
 fn collect_free_vars_from_expr(
     expr: &dyn Expression,
@@ -3476,16 +3437,12 @@ fn collect_free_vars_from_expr(
     // Literals (Number, String, Boolean, Null), PathAccess: no variable refs.
 }
 
-
-
 // ==================== Attribute decorators ====================
 
 /// The attribute marking a function as an attribute handler: applying
 /// `#[handler_name(args)]` to a function wraps every call of it in
 /// `handler_name(args, &original, ...call_args)`.
 const ATTR_HANDLER_MARKER: &str = "attr";
-
-
 
 /// Snapshot of a `#[attr]`-declared handler: the parameter types it expects
 /// and its return type.
@@ -3494,16 +3451,12 @@ struct HandlerInfo {
     return_type: DataType,
 }
 
-
-
 /// One applied decorator attribute: its handler name and the argument
 /// values written inside `#[...]` (in source order).
 struct AppliedAttr {
     name: String,
     arg_values: Vec<String>,
 }
-
-
 
 /// The attribute-argument values of an applied attribute, in source order:
 /// positional values first (the primary value among them), then named
@@ -3513,8 +3466,6 @@ fn attr_arg_values(attr: &Attribute) -> Vec<String> {
     args.extend(attr.named.iter().map(|(_, value)| value.clone()));
     args
 }
-
-
 
 /// One attribute argument as an IR expression, typed by the handler
 /// parameter that will receive it.
@@ -3550,8 +3501,6 @@ fn attr_arg_expr(
         )),
     }
 }
-
-
 
 /// Apply runtime decorators declared with `#[attr]`.
 ///
@@ -3720,8 +3669,6 @@ pub fn apply_attribute_decorators(ir: &mut GobolIR) -> Result<(), String> {
     Ok(())
 }
 
-
-
 // ==================== 单态化器（Monomorphizer） ====================
 
 /// 单态化器：把「顶层泛型函数」实例化成针对具体类型的普通函数，并把所有
@@ -3759,8 +3706,6 @@ pub struct Monomorphizer {
     errors: Vec<String>,
 }
 
-
-
 #[derive(Clone)]
 struct GenericMethodTemplate {
     function: IRFunction,
@@ -3768,13 +3713,9 @@ struct GenericMethodTemplate {
     method_params: Vec<String>,
 }
 
-
-
 /// 单态化递归展开的最大嵌套深度。超过该深度的泛型调用不再展开，改为保留
 /// 原模板兜底，从而在“类型参数空间无界”时能可靠终止。
 const MAX_INSTANCE_DEPTH: usize = 64;
-
-
 
 impl Monomorphizer {
     pub fn new() -> Self {
@@ -5012,15 +4953,11 @@ impl Monomorphizer {
     }
 }
 
-
-
 impl Default for Monomorphizer {
     fn default() -> Self {
         Self::new()
     }
 }
-
-
 
 fn parse_generic_type_name(name: &str) -> Option<(String, Vec<DataType>)> {
     let open = name.find('<')?;
@@ -5051,8 +4988,6 @@ fn parse_generic_type_name(name: &str) -> Option<(String, Vec<DataType>)> {
         parts.into_iter().map(parse_data_type_name).collect(),
     ))
 }
-
-
 
 fn parse_data_type_name(name: &str) -> DataType {
     let name = name.trim();
@@ -5128,8 +5063,6 @@ fn substitute_ir_data_type(data_type: &DataType, bindings: &HashMap<String, Data
     }
 }
 
-
-
 /// 把 DataType 折叠成一个用于实例命名的、仅含字母数字与下划线的短标识。
 fn sanitize_type_name(dt: &DataType) -> String {
     let s = dt.to_string();
@@ -5147,8 +5080,6 @@ fn sanitize_type_name(dt: &DataType) -> String {
         out
     }
 }
-
-
 
 #[cfg(test)]
 mod decorator_tests {
@@ -5413,6 +5344,42 @@ mod decorator_tests {
 
         let err = apply_attribute_decorators(&mut ir).expect_err("main must reject decoration");
         assert!(err.contains("entry point"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn format_string_keeps_interpolation_after_escapes_and_unicode() {
+        let format = FormatString::new(r"响应:\n {response}");
+        assert_eq!(format.get_value(), "响应:\n {response}");
+        assert_eq!(
+            format.get_variables()[0].pos_in_value as usize,
+            format.get_value().find('{').expect("interpolation brace")
+        );
+
+        let mut builder = IRBuilder::new();
+        format.accept(&mut builder);
+        let expression = builder.expr_stack.pop().expect("formatted IR expression");
+
+        fn contains_response(expr: &IRExpr) -> bool {
+            match expr {
+                IRExpr::Variable(name) => name == "response",
+                IRExpr::Binary { left, right, .. } => {
+                    contains_response(left) || contains_response(right)
+                }
+                _ => false,
+            }
+        }
+        fn contains_prefix(expr: &IRExpr) -> bool {
+            match expr {
+                IRExpr::Literal(LitValue::Str(value)) => value == "响应:\n ",
+                IRExpr::Binary { left, right, .. } => {
+                    contains_prefix(left) || contains_prefix(right)
+                }
+                _ => false,
+            }
+        }
+
+        assert!(contains_response(&expression));
+        assert!(contains_prefix(&expression));
     }
 
     #[test]

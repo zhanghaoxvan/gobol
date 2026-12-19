@@ -88,7 +88,7 @@ fn workspace_root() -> PathBuf {
 pub fn init_test_env() {
     INIT.call_once(|| {
         let status = Command::new("cargo")
-            .args(&["build", "--release", "--bin", "gobol"])
+            .args(["build", "--release", "--bin", "gobol"])
             .current_dir(workspace_root())
             .status()
             .expect("cargo build --release 编译失败");

@@ -1,10 +1,40 @@
-
-
 mod common;
 
 use common::*;
 
+#[test]
+fn test_format_string_interpolates_string_from_generic_result_method() {
+    let result = run_inline_test(
+        r#"import result;
+func response(): Result<str, str> {
+    Result::Ok("hello")
+}
+func main() {
+    var body = response().take();
+    io::println(@"Response:\n{body}");
+}"#,
+    );
+    result.assert_success();
+    assert_eq!(result.stdout.replace("\r\n", "\n"), "Response:\nhello\n");
+}
 
+#[test]
+fn test_format_string_interpolates_generic_result_match_payload() {
+    let result = run_inline_test(
+        r#"import result;
+func response(): Result<str, str> {
+    Result::Ok("hello")
+}
+func main() {
+    match response() {
+        Result::Ok(response) => io::println(@"Response:\n{response}"),
+        Result::Err(error) => io::println(@"Error: {error}"),
+    }
+}"#,
+    );
+    result.assert_success();
+    assert_eq!(result.stdout.replace("\r\n", "\n"), "Response:\nhello\n");
+}
 
 #[test]
 fn test_try_operator_uses_result_protocol_and_propagates_errors() {
@@ -38,7 +68,105 @@ func main() {
     assert_eq!(output, ["42", "true"], "stdout:\n{}", result.stdout);
 }
 
+#[test]
+fn test_try_operator_uses_option_protocol_and_propagates_none() {
+    let result = run_inline_test(
+        r#"import option;
+func some(): Option<int> {
+    Option<int>::Some(41)
+}
+func none(): Option<int> {
+    Option<int>::None
+}
+func forward_some(): Option<int> {
+    var unwrapped: int = some()?;
+    Option<int>::Some(unwrapped + 1)
+}
+func forward_none(): Option<int> {
+    var unwrapped: int = none()?;
+    Option<int>::Some(unwrapped + 1)
+}
+func main() {
+    io::println(forward_some().take() as str);
+    io::println(forward_none().is_none() as str);
+}"#,
+    );
+    assert!(
+        result.success,
+        "Option try propagation failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+        result.exit_code, result.stdout, result.stderr
+    );
+    let output: Vec<&str> = result
+        .stdout
+        .lines()
+        .filter(|line| *line == "42" || *line == "true")
+        .collect();
+    assert_eq!(
+        output,
+        ["42", "true"],
+        "stdout:\n{}\nstderr:\n{}",
+        result.stdout,
+        result.stderr
+    );
+}
 
+#[test]
+fn test_try_operator_rejects_option_outside_option_returning_function() {
+    let result = run_inline_test(
+        r#"import option;
+func invalid(): int {
+    var value: int = Option<int>::Some(1)?;
+    value
+}
+func main() {
+    io::println(invalid() as str);
+}"#,
+    );
+    result.assert_failure(ExitCode::CompileError);
+    assert!(
+        result
+            .stderr
+            .contains("only be used in a function returning Option<T>"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn test_core_option_try_protocol_propagates_none() {
+    let result = run_inline_test(
+        r#"import core::option;
+func some(): Option<int> {
+    Option<int>::Some(7)
+}
+func none(): Option<int> {
+    Option<int>::None
+}
+func forward_some(): Option<int> {
+    var value: int = some()?;
+    Option<int>::Some(value + 1)
+}
+func forward_none(): Option<int> {
+    var value: int = none()?;
+    Option<int>::Some(value + 1)
+}
+func main() {
+    io::println(forward_some().value(0) as str);
+    io::println(forward_none().value(-1) as str);
+}"#,
+    );
+    assert!(
+        result.success,
+        "Core Option try propagation failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+        result.exit_code, result.stdout, result.stderr
+    );
+    let output: Vec<&str> = result
+        .stdout
+        .lines()
+        .filter(|line| *line == "8" || *line == "-1")
+        .collect();
+    assert_eq!(output, ["8", "-1"], "stdout:\n{}", result.stdout);
+}
 
 #[test]
 fn test_result_float_payload_is_returned_without_numeric_conversion() {
@@ -79,8 +207,6 @@ func main() {
     );
 }
 
-
-
 #[test]
 fn test_generic_trait_bound_method_monomorphizes_with_impl_check() {
     let result = run_inline_test(
@@ -106,8 +232,6 @@ func main() {
     assert_eq!(result.stdout.lines().last().unwrap(), "42");
 }
 
-
-
 /// 用例：advanced/bubble_sort.gbl | 预期正常运行
 #[test]
 fn test_advanced_bubble_sort() {
@@ -115,8 +239,6 @@ fn test_advanced_bubble_sort() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：advanced/fibonacci.gbl | 预期正常运行
 #[test]
@@ -126,8 +248,6 @@ fn test_advanced_fibonacci() {
     result.assert_success();
 }
 
-
-
 /// 用例：advanced/prime_numbers.gbl | 预期正常运行
 #[test]
 fn test_advanced_prime_numbers() {
@@ -135,8 +255,6 @@ fn test_advanced_prime_numbers() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：arrays/array_add.gbl | 预期正常运行
 #[test]
@@ -146,8 +264,6 @@ fn test_arrays_array_add() {
     result.assert_success();
 }
 
-
-
 /// 用例：arrays/array_index.gbl | 预期正常运行
 #[test]
 fn test_arrays_array_index() {
@@ -155,8 +271,6 @@ fn test_arrays_array_index() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 #[test]
 fn test_byte_array_length() {
@@ -169,8 +283,6 @@ fn test_byte_array_length() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "3");
 }
-
-
 
 #[test]
 fn test_vec_generic_constructor_forms() {
@@ -187,8 +299,6 @@ func main() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "5");
 }
-
-
 
 #[test]
 fn test_higher_order_function_signatures_and_abi() {
@@ -221,8 +331,6 @@ func main() {
     assert_eq!(result.stdout.lines().collect::<Vec<_>>(), ["3.75", "true"]);
 }
 
-
-
 #[test]
 fn test_generic_struct_method_specializes_by_receiver_type() {
     let result = run_inline_test(
@@ -246,8 +354,6 @@ func main() {
     );
 }
 
-
-
 #[test]
 fn test_enum_qualified_match_patterns() {
     let result = run_inline_test(
@@ -269,8 +375,6 @@ func main() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "2");
 }
-
-
 
 #[test]
 fn test_enum_multiple_payload_construction_and_match_binding() {
@@ -309,8 +413,6 @@ fn test_enum_multiple_payload_construction_and_match_binding() {
     );
 }
 
-
-
 #[test]
 fn test_enum_payload_pattern_arity_mismatch_is_rejected() {
     let result = run_inline_test(
@@ -331,8 +433,6 @@ func main() {
         result.stderr
     );
 }
-
-
 
 #[test]
 fn test_generic_enum_single_payload_remains_compatible() {
@@ -362,8 +462,6 @@ func main() {
     assert_eq!(result.stdout.trim().replace("\r\n", "\n"), "42\n1.25");
 }
 
-
-
 #[test]
 fn test_generic_enum_variant_return_keeps_type_arguments() {
     let result = run_inline_test(
@@ -388,8 +486,6 @@ func main() {
     assert_eq!(result.stdout.trim(), "ok");
 }
 
-
-
 #[test]
 fn test_semantic_diagnostics_report_source_lines() {
     let result = run_inline_test(
@@ -399,8 +495,6 @@ fn test_semantic_diagnostics_report_source_lines() {
     assert!(result.stderr.contains(":3:"), "{}", result.stderr);
     assert!(result.stderr.contains(":4:"), "{}", result.stderr);
 }
-
-
 
 #[test]
 fn test_debugger_breakpoint_and_single_step() {
@@ -490,8 +584,6 @@ fn test_debugger_breakpoint_and_single_step() {
     std::fs::remove_dir_all(&temp_dir).expect("remove debugger test directory");
 }
 
-
-
 #[test]
 fn test_tcp_receive_bytes_and_peer_eof() {
     use std::io::{Read, Write};
@@ -561,12 +653,10 @@ func main() {
     assert!(result.stdout.contains("HTTP/1.1 200 OK"));
     assert_eq!(output.last(), Some(&"hello"));
     assert!(
-        output.iter().any(|line| *line == "0"),
+        output.contains(&"0"),
         "EOF must yield an empty chunk: {output:?}"
     );
 }
-
-
 
 #[test]
 fn test_string_index() {
@@ -579,8 +669,6 @@ fn test_string_index() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "e");
 }
-
-
 
 #[test]
 fn test_process_arguments() {
@@ -602,8 +690,6 @@ func main() {
     assert!(result.stdout.lines().any(|line| line == "second"));
 }
 
-
-
 #[test]
 fn test_thread_join_preserves_64_bit_return_value() {
     let result = run_inline_test(
@@ -622,8 +708,6 @@ func main() {
     assert_eq!(result.stdout.trim(), "4294967303");
 }
 
-
-
 #[test]
 fn test_print_file_contents_as_string() {
     let result = run_inline_test(
@@ -639,8 +723,6 @@ func main() {
     result.assert_stdout_contains("// std/fs.gbl");
 }
 
-
-
 #[test]
 fn test_pointer_dereference() {
     let result = run_inline_test(
@@ -653,8 +735,6 @@ fn test_pointer_dereference() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "5");
 }
-
-
 
 #[test]
 fn test_pointer_parameter_mutates_argument() {
@@ -671,8 +751,6 @@ func main() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "6");
 }
-
-
 
 #[test]
 fn test_swap_through_pointer_parameters() {
@@ -694,8 +772,6 @@ func main() {
     assert_eq!(result.stdout.lines().collect::<Vec<_>>(), ["2", "1"]);
 }
 
-
-
 #[test]
 fn test_reference_parameter_mutates_argument() {
     let result = run_inline_test(
@@ -712,8 +788,6 @@ func main() {
     assert_eq!(result.stdout.trim(), "1");
 }
 
-
-
 #[test]
 fn test_reference_parameter_auto_dereferences() {
     let result = run_inline_test(
@@ -728,8 +802,6 @@ func main() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "6");
 }
-
-
 
 #[test]
 fn test_string_to_int_cast() {
@@ -757,8 +829,6 @@ fn test_string_to_int_cast() {
     );
 }
 
-
-
 #[test]
 fn test_string_concatenation_continues_after_operator_newline() {
     let result = run_inline_test(
@@ -777,8 +847,6 @@ fn test_string_concatenation_continues_after_operator_newline() {
         "GET / HTTP/1.1 Host: localhost Connection: close"
     );
 }
-
-
 
 #[test]
 fn test_variable_shadowing_restores_outer_binding() {
@@ -811,8 +879,6 @@ fn test_variable_shadowing_restores_outer_binding() {
     );
 }
 
-
-
 #[test]
 fn test_read_stdin_then_print_integer() {
     let result = run_inline_test_with_stdin(
@@ -825,8 +891,6 @@ fn test_read_stdin_then_print_integer() {
     result.assert_success();
     assert_eq!(result.stdout.trim(), "40");
 }
-
-
 
 #[test]
 fn test_invalid_string_to_int_cast_traps() {
@@ -841,8 +905,6 @@ fn test_invalid_string_to_int_cast_traps() {
     );
 }
 
-
-
 #[test]
 fn test_overflowing_string_to_int_cast_traps() {
     let result = run_inline_test(
@@ -853,8 +915,6 @@ fn test_overflowing_string_to_int_cast_traps() {
     assert!(!result.success, "overflowing integer text must trap");
 }
 
-
-
 /// 用例：arrays/array_literal.gbl | 预期正常运行
 #[test]
 fn test_arrays_array_literal() {
@@ -862,8 +922,6 @@ fn test_arrays_array_literal() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：basic/hello_world.gbl | 预期正常运行
 #[test]
@@ -873,8 +931,6 @@ fn test_basic_hello_world() {
     result.assert_success();
 }
 
-
-
 /// 用例：basic/variables.gbl | 预期正常运行
 #[test]
 fn test_basic_variables() {
@@ -883,8 +939,6 @@ fn test_basic_variables() {
     result.assert_success();
 }
 
-
-
 /// 用例：control_flow/break_continue.gbl | 预期正常运行
 #[test]
 fn test_control_flow_break_continue() {
@@ -892,8 +946,6 @@ fn test_control_flow_break_continue() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：control_flow/for_loop.gbl | 预期正常运行
 #[test]
@@ -911,8 +963,6 @@ fn test_control_flow_if_else() {
     result.assert_success();
 }
 
-
-
 /// 用例：control_flow/if_else_if.gbl | 预期正常运行
 #[test]
 fn test_control_flow_if_else_if() {
@@ -920,8 +970,6 @@ fn test_control_flow_if_else_if() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：control_flow/while_loop.gbl | 预期正常运行
 #[test]
@@ -931,8 +979,6 @@ fn test_control_flow_while_loop() {
     result.assert_success();
 }
 
-
-
 /// 用例：errors/assign_to_const.gbl | 预期编译失败
 #[test]
 fn test_errors_assign_to_const() {
@@ -940,8 +986,6 @@ fn test_errors_assign_to_const() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_failure(ExitCode::CompileError);
 }
-
-
 
 /// 用例：errors/missing_return.gbl | 预期编译失败
 #[test]
@@ -951,8 +995,6 @@ fn test_errors_missing_return() {
     result.assert_failure(ExitCode::CompileError);
 }
 
-
-
 /// 用例：errors/type_mismatch.gbl | 预期编译失败
 #[test]
 fn test_errors_type_mismatch() {
@@ -960,8 +1002,6 @@ fn test_errors_type_mismatch() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_failure(ExitCode::CompileError);
 }
-
-
 
 /// 用例：errors/undefined_variable.gbl | 预期编译失败
 #[test]
@@ -971,8 +1011,6 @@ fn test_errors_undefined_variable() {
     result.assert_failure(ExitCode::CompileError);
 }
 
-
-
 /// 用例：errors/missing_impl.gbl | 预期编译失败
 #[test]
 fn test_errors_missing_impl() {
@@ -980,8 +1018,6 @@ fn test_errors_missing_impl() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_failure(ExitCode::CompileError);
 }
-
-
 
 /// 用例：functions/add.gbl | 预期正常运行
 #[test]
@@ -991,8 +1027,6 @@ fn test_functions_add() {
     result.assert_success();
 }
 
-
-
 /// 用例：functions/factorial.gbl | 预期正常运行
 #[test]
 fn test_functions_factorial() {
@@ -1001,8 +1035,6 @@ fn test_functions_factorial() {
     result.assert_success();
 }
 
-
-
 /// 用例：functions/void_return.gbl | 预期正常运行
 #[test]
 fn test_functions_void_return() {
@@ -1010,8 +1042,6 @@ fn test_functions_void_return() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：functions/global_var.gbl | 预期正常运行
 #[test]
@@ -1023,8 +1053,6 @@ fn test_functions_global_var() {
     result.assert_stdout_contains("after +10: 13");
 }
 
-
-
 /// 用例：modules/lib/math.gbl | 预期编译失败（库文件，无main，AOT链接缺main符号）
 #[test]
 fn test_modules_lib_math() {
@@ -1034,8 +1062,6 @@ fn test_modules_lib_math() {
     result.assert_failure(ExitCode::CompileError);
 }
 
-
-
 /// 用例：modules/main.gbl | 预期正常运行
 #[test]
 fn test_modules_main() {
@@ -1044,8 +1070,6 @@ fn test_modules_main() {
     result.assert_success();
 }
 
-
-
 /// 用例：structs/constructor.gbl | 预期正常运行
 #[test]
 fn test_structs_constructor() {
@@ -1053,8 +1077,6 @@ fn test_structs_constructor() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 #[test]
 fn test_multiline_struct_literal_tail_expression() {
@@ -1084,8 +1106,6 @@ func main() {
     assert!(result.stdout.lines().any(|line| line == "11"));
 }
 
-
-
 /// 用例：structs/point.gbl | 预期正常运行
 #[test]
 fn test_structs_point() {
@@ -1093,8 +1113,6 @@ fn test_structs_point() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：structs/rectangle.gbl | 预期正常运行
 #[test]
@@ -1104,8 +1122,6 @@ fn test_structs_rectangle() {
     result.assert_success();
 }
 
-
-
 /// 用例：types/type_conversion.gbl | 预期正常运行
 #[test]
 fn test_types_type_conversion() {
@@ -1113,8 +1129,6 @@ fn test_types_type_conversion() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：expressions/match_expr.gbl | 预期正常运行
 #[test]
@@ -1124,8 +1138,6 @@ fn test_expressions_match_expr() {
     result.assert_success();
 }
 
-
-
 /// 用例：expressions/block_expr.gbl | 预期正常运行
 #[test]
 fn test_expressions_block_expr() {
@@ -1133,8 +1145,6 @@ fn test_expressions_block_expr() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：expressions/implicit_return.gbl | 预期正常运行
 #[test]
@@ -1144,8 +1154,6 @@ fn test_expressions_implicit_return() {
     result.assert_success();
 }
 
-
-
 /// 用例：expressions/short_circuit.gbl | 预期正常运行
 #[test]
 fn test_expressions_short_circuit() {
@@ -1153,8 +1161,6 @@ fn test_expressions_short_circuit() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：control_flow/for_index_value.gbl | 预期正常运行
 #[test]
@@ -1164,8 +1170,6 @@ fn test_control_flow_for_index_value() {
     result.assert_success();
 }
 
-
-
 /// 用例：control_flow/for_string.gbl | 预期正常运行
 #[test]
 fn test_control_flow_for_string() {
@@ -1173,8 +1177,6 @@ fn test_control_flow_for_string() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：types/println.gbl | 预期正常运行
 #[test]
@@ -1184,8 +1186,6 @@ fn test_types_println() {
     result.assert_success();
 }
 
-
-
 /// 用例：traits/add.gbl | 预期正常运行
 #[test]
 fn test_traits_add() {
@@ -1193,8 +1193,6 @@ fn test_traits_add() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：traits/operator_chain.gbl | 预期正常运行
 #[test]
@@ -1204,8 +1202,6 @@ fn test_traits_operator_chain() {
     result.assert_success();
 }
 
-
-
 /// 用例：traits/custom_struct.gbl | 预期正常运行
 #[test]
 fn test_traits_custom_struct() {
@@ -1213,8 +1209,6 @@ fn test_traits_custom_struct() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：traits/multiple_impl.gbl | 预期正常运行
 #[test]
@@ -1224,8 +1218,6 @@ fn test_traits_multiple_impl() {
     result.assert_success();
 }
 
-
-
 /// 用例：namespace/import.gbl | 预期正常运行
 #[test]
 fn test_namespace_import() {
@@ -1233,8 +1225,6 @@ fn test_namespace_import() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：namespace/path_access.gbl | 预期正常运行
 #[test]
@@ -1244,8 +1234,6 @@ fn test_namespace_path_access() {
     result.assert_success();
 }
 
-
-
 /// 用例：metaprogramming/expand.gbl | 预期正常运行
 #[test]
 fn test_metaprogramming_expand() {
@@ -1253,8 +1241,6 @@ fn test_metaprogramming_expand() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：ffi/variadic.gbl | 预期正常运行
 #[test]
@@ -1264,8 +1250,6 @@ fn test_ffi_variadic() {
     result.assert_success();
 }
 
-
-
 /// 用例：stdlib/ref_test.gbl | 预期正常运行
 #[test]
 fn test_stdlib_ref_test() {
@@ -1273,8 +1257,6 @@ fn test_stdlib_ref_test() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：stdlib/result_test.gbl | 预期正常运行
 #[test]
@@ -1284,8 +1266,6 @@ fn test_stdlib_result_test() {
     result.assert_success();
 }
 
-
-
 /// 用例：stdlib/enum_test.gbl | 预期正常运行
 #[test]
 fn test_stdlib_enum_test() {
@@ -1293,8 +1273,6 @@ fn test_stdlib_enum_test() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：stdlib/fs_test.gbl | 文件系统测试
 #[test]
@@ -1304,8 +1282,6 @@ fn test_stdlib_fs_test() {
     result.assert_success();
 }
 
-
-
 /// 用例：stdlib/math_test.gbl | 数学函数测试
 #[test]
 fn test_stdlib_math_test() {
@@ -1313,8 +1289,6 @@ fn test_stdlib_math_test() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：stdlib/net_test.gbl | 网络模块测试
 #[test]
@@ -1324,8 +1298,6 @@ fn test_stdlib_net_test() {
     result.assert_success();
 }
 
-
-
 /// The standard range iterator implements Iterator and returns Option values.
 #[test]
 fn test_stdlib_range_iterator_trait() {
@@ -1333,8 +1305,6 @@ fn test_stdlib_range_iterator_trait() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：stdlib/str_test.gbl | 字符串测试
 #[test]
@@ -1344,8 +1314,6 @@ fn test_stdlib_str_test() {
     result.assert_success();
 }
 
-
-
 /// 用例：functions/lambda.gbl | 预期正常运行
 #[test]
 fn test_functions_lambda() {
@@ -1353,8 +1321,6 @@ fn test_functions_lambda() {
     let result = run_gobol(path.to_str().unwrap(), false);
     result.assert_success();
 }
-
-
 
 /// 用例：stdlib/gc_test.gbl | GC 自动回收垃圾、幸存对象数据完好
 #[test]
@@ -1365,8 +1331,6 @@ fn test_stdlib_gc_test() {
     result.assert_stdout_contains("keep 11 22 33 44");
     result.assert_stdout_contains("GC_RAN");
 }
-
-
 
 /// 用例：stdlib/custom_attr_test.gbl | 自定义 attr 保留为运行时元数据 + 未知 attr 警告
 #[test]
@@ -1383,8 +1347,6 @@ fn test_stdlib_custom_attr_test() {
         result.stderr
     );
 }
-
-
 
 /// 用例：stdlib/decorator_test.gbl | #[attr] 装饰器：调用流经处理器
 #[test]

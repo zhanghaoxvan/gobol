@@ -11,6 +11,7 @@ tower-lsp = { workspace = true }
 tokio = { workspace = true }
 dashmap = { workspace = true }
 url = { workspace = true }
+toml = { workspace = true }
 
 [[bin]]
 name = "gobol-lsp"

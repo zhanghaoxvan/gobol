@@ -1,8 +1,4 @@
-
-
 use super::*;
-
-
 
 impl AstVisitor for SemanticAnalyzer {
     fn visit_ast_node(&mut self, _node: &dyn AstNode) {}
@@ -2437,9 +2433,14 @@ impl AstVisitor for SemanticAnalyzer {
                 ),
                 _ => ("", Vec::new()),
             };
-            if operand_name != "Result" || operand_args.len() != 2 {
+            let expected_arity = match operand_name {
+                "Result" => 2,
+                "Option" => 1,
+                _ => 0,
+            };
+            if expected_arity == 0 || operand_args.len() != expected_arity {
                 self.error(&format!(
-                    "The '?' operator requires Result<T, E>, got {}",
+                    "The '?' operator requires Result<T, E> or Option<T>, got {}",
                     data_type_to_string(inner_type)
                 ));
                 self.type_stack.push(DataType::Unknown);
@@ -2453,27 +2454,36 @@ impl AstVisitor for SemanticAnalyzer {
                 ),
                 _ => ("", Vec::new()),
             };
-            if self.current_function.is_empty() || return_name != "Result" || return_args.len() != 2
+            if self.current_function.is_empty()
+                || return_name != operand_name
+                || return_args.len() != expected_arity
             {
-                self.error(
-                    "The '?' operator can only be used in a function returning Result<T, E>",
-                );
+                let expected_return = if operand_name == "Result" {
+                    "Result<T, E>"
+                } else {
+                    "Option<T>"
+                };
+                self.error(&format!(
+                    "The '?' operator can only be used in a function returning {expected_return}"
+                ));
                 self.type_stack.push(DataType::Unknown);
                 return;
             }
 
-            let operand_error = &operand_args[1];
-            let return_error = &return_args[1];
-            if !matches!(operand_error, DataType::Unknown)
-                && !matches!(return_error, DataType::Unknown)
-                && !Environment::is_type_compatible(return_error, operand_error)
-            {
-                self.error(&format!(
-                    "The '?' operator error type '{}' is incompatible with the function error type '{}'",
-                    operand_error, return_error
-                ));
-                self.type_stack.push(operand_args[0].clone());
-                return;
+            if operand_name == "Result" {
+                let operand_error = &operand_args[1];
+                let return_error = &return_args[1];
+                if !matches!(operand_error, DataType::Unknown)
+                    && !matches!(return_error, DataType::Unknown)
+                    && !Environment::is_type_compatible(return_error, operand_error)
+                {
+                    self.error(&format!(
+                        "The '?' operator error type '{}' is incompatible with the function error type '{}'",
+                        operand_error, return_error
+                    ));
+                    self.type_stack.push(operand_args[0].clone());
+                    return;
+                }
             }
 
             self.type_stack.push(operand_args[0].clone());

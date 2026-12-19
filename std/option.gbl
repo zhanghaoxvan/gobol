@@ -11,6 +11,20 @@ enum Option<T> {
     None,
 }
 
+impl<T> Try<T, Option<T>> for Option<T> {
+    func is_residual(self): bool {
+        self._tag == 1
+    }
+
+    func into_output(self): T {
+        self._0
+    }
+
+    func into_residual(self): Option<T> {
+        Option<T>::None
+    }
+}
+
 impl<T> Option<T> {
     // 判断是否是 Some
     func is_some(self): bool {

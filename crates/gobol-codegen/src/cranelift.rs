@@ -1,5 +1,3 @@
-
-
 #[path = "cranelift/expressions.rs"]
 mod expressions;
 
@@ -15,34 +13,24 @@ mod statements;
 // (via a small runtime), string concatenation, and casts.
 use crate::environment::DataType;
 
-
 use crate::ir::*;
 
-
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-
 
 use cranelift_codegen::ir::{
     self, AbiParam, BlockArg, Inst, InstBuilder, MemFlagsData, StackSlot, StackSlotData,
     StackSlotKind, types,
 };
 
-
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-
 
 use cranelift_module::{DataDescription, Linkage, Module};
 
-
 use cranelift_object::{ObjectBuilder, ObjectModule};
-
 
 use gobol_common::ast::Attribute;
 
-
 use std::collections::{HashMap, HashSet};
-
-
 
 /// How a net struct-intrinsic should be lowered: either building a
 /// `Result<_, str>` value in code, exposing a raw loaded payload value, or
@@ -57,8 +45,6 @@ enum NetIntrinsicKind {
     /// Plain primitive return (int/str/bool) — call the C func directly.
     Plain,
 }
-
-
 
 /// The type of the Ok payload inside a net-returned `Result<_, str>`.
 #[derive(Clone, Copy, PartialEq)]
@@ -75,7 +61,23 @@ enum OkPayload {
     Unit,
 }
 
-
+fn enum_variant_tag(method: &IRFunction) -> Option<i64> {
+    let body = method.body.as_ref()?;
+    let IRStmt::Assignment {
+        target: IRExpr::MemberAccess { member, .. },
+        value: IRExpr::Literal(LitValue::Int(tag)),
+    } = body.statements.first()?
+    else {
+        return None;
+    };
+    let returns_self = body.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            IRStmt::Return(Some(IRExpr::Variable(returned_self))) if returned_self == "self"
+        )
+    });
+    (member == "_tag" && returns_self).then_some(*tag)
+}
 
 // ==================== TypeResolver ====================
 
@@ -98,8 +100,6 @@ pub struct TypeResolver {
     /// variable name -> type (per-function, reset between functions)
     var_types: HashMap<String, DataType>,
 }
-
-
 
 impl TypeResolver {
     pub fn new() -> Self {
@@ -337,6 +337,54 @@ impl TypeResolver {
         })
     }
 
+    fn generic_method_return_type(&self, receiver: &str, method: &str) -> Option<DataType> {
+        let (receiver_name, receiver_args) = generic_type_parts(receiver)?;
+        let definition = self.struct_definition(receiver_name)?;
+        if definition.generic_params.len() != receiver_args.len() {
+            return None;
+        }
+
+        let bindings: HashMap<_, _> = definition
+            .generic_params
+            .iter()
+            .zip(receiver_args)
+            .map(|(parameter, argument)| (parameter.clone(), parse_data_type_name(argument.trim())))
+            .collect();
+
+        self.func_signatures.iter().find_map(|(name, signature)| {
+            let (owner, method_name) = name.rsplit_once("::")?;
+            let (owner_name, _) = generic_type_parts(owner).unwrap_or((owner, Vec::new()));
+            if owner_name != receiver_name || method_name != method {
+                return None;
+            }
+            match signature {
+                DataType::Function { return_type, .. } => {
+                    Some(substitute_generic_type(return_type, &bindings))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn generic_enum_payload_type(&self, ty: &DataType, enum_type: &DataType) -> Option<DataType> {
+        let DataType::Struct(enum_name) = enum_type else {
+            return None;
+        };
+        let (enum_base, arguments) = generic_type_parts(enum_name)?;
+        let definition = self.struct_definition(enum_base)?;
+        if definition.generic_params.len() != arguments.len() {
+            return None;
+        }
+        let bindings: HashMap<_, _> = definition
+            .generic_params
+            .iter()
+            .zip(arguments)
+            .map(|(parameter, argument)| (parameter.clone(), parse_data_type_name(argument)))
+            .collect();
+        let concrete_type = substitute_generic_type(ty, &bindings);
+        (concrete_type != *ty).then_some(concrete_type)
+    }
+
     /// Return type of an intrinsic arithmetic method on a primitive type.
     /// These methods (add, sub, mul, div, rem, eq, ne, lt, gt, le, ge) are the
     /// trait-based operator implementations for built-in numeric types.
@@ -438,6 +486,9 @@ impl TypeResolver {
                     let full = format!("{}::{}", sname, method);
                     if self.func_return_types.contains_key(&full) {
                         return self.func_return_type(&full);
+                    }
+                    if let Some(return_type) = self.generic_method_return_type(sname, method) {
+                        return return_type;
                     }
                 }
                 // Also try Type::method for static-like calls
@@ -550,13 +601,13 @@ impl TypeResolver {
                 ..
             } => {
                 method.contains("str")
+                    || matches!(self.infer_type(e), DataType::Str)
                     || (method == "add"
                         && (self.contains_str(object)
                             || args.iter().any(|arg| self.contains_str(arg))))
             }
             IRExpr::Call { func, .. } => {
-                matches!(self.func_return_types.get(func), Some(DataType::Str))
-                    || func.contains("str")
+                matches!(self.func_return_type(func), DataType::Str) || func.contains("str")
             }
             IRExpr::Binary { left, right, .. } => {
                 self.contains_str(left) || self.contains_str(right)
@@ -566,15 +617,103 @@ impl TypeResolver {
     }
 }
 
+fn generic_type_parts(name: &str) -> Option<(&str, Vec<&str>)> {
+    let open = name.find('<')?;
+    if !name.ends_with('>') {
+        return None;
+    }
 
+    let base = name[..open].trim();
+    let args = &name[open + 1..name.len() - 1];
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in args.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(args[start..index].trim());
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if !args.trim().is_empty() {
+        parts.push(args[start..].trim());
+    }
+    Some((base, parts))
+}
+
+fn parse_data_type_name(name: &str) -> DataType {
+    match name {
+        "int" => DataType::Int,
+        "float" => DataType::Float,
+        "str" => DataType::Str,
+        "bool" => DataType::Bool,
+        "byte" => DataType::Byte,
+        "none" => DataType::None_,
+        _ if name.ends_with("[]") => {
+            DataType::Array(Box::new(parse_data_type_name(&name[..name.len() - 2])))
+        }
+        _ => DataType::Struct(name.to_string()),
+    }
+}
+
+fn substitute_generic_type(ty: &DataType, bindings: &HashMap<String, DataType>) -> DataType {
+    match ty {
+        DataType::Struct(name) => {
+            if let Some(bound) = bindings.get(name) {
+                return bound.clone();
+            }
+            if let Some((base, args)) = generic_type_parts(name) {
+                let substituted = args
+                    .into_iter()
+                    .map(|arg| substitute_generic_type(&parse_data_type_name(arg), bindings))
+                    .map(|arg| arg.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return DataType::Struct(format!("{base}<{substituted}>"));
+            }
+            ty.clone()
+        }
+        DataType::Nullable(inner) => {
+            DataType::Nullable(Box::new(substitute_generic_type(inner, bindings)))
+        }
+        DataType::Array(inner) => {
+            DataType::Array(Box::new(substitute_generic_type(inner, bindings)))
+        }
+        DataType::Tuple(elements) => DataType::Tuple(
+            elements
+                .iter()
+                .map(|element| substitute_generic_type(element, bindings))
+                .collect(),
+        ),
+        DataType::Reference(inner) => {
+            DataType::Reference(Box::new(substitute_generic_type(inner, bindings)))
+        }
+        DataType::Pointer(inner) => {
+            DataType::Pointer(Box::new(substitute_generic_type(inner, bindings)))
+        }
+        DataType::Function {
+            parameters,
+            return_type,
+        } => DataType::Function {
+            parameters: parameters
+                .iter()
+                .map(|parameter| substitute_generic_type(parameter, bindings))
+                .collect(),
+            return_type: Box::new(substitute_generic_type(return_type, bindings)),
+        },
+        _ => ty.clone(),
+    }
+}
 
 impl Default for TypeResolver {
     fn default() -> Self {
         Self::new()
     }
 }
-
-
 
 // ==================== Variadic stubs ====================
 
@@ -596,8 +735,6 @@ pub struct VariadicStub {
     /// The function's return type.
     pub return_type: DataType,
 }
-
-
 
 impl VariadicStub {
     /// Symbol name used in the object file and the C stub file.
@@ -676,8 +813,6 @@ impl VariadicStub {
     }
 }
 
-
-
 // ==================== Backend ====================
 
 pub struct CraneliftBackend {
@@ -704,6 +839,8 @@ pub struct CraneliftBackend {
     global_vars: HashMap<String, (cranelift_module::DataId, DataType, Option<IRExpr>)>,
     /// struct name -> set of constructor method names (e.g. "new")
     constructors: HashMap<String, bool>,
+    /// Enum variant constructor -> (enum name, discriminant).
+    enum_variants: HashMap<String, (String, i64)>,
     /// centralised type inference / layout / return-type lookup
     type_resolver: TypeResolver,
 
@@ -741,14 +878,25 @@ pub struct CraneliftBackend {
     no_runtime: bool,
 }
 
-
-
 impl CraneliftBackend {
     /// Compile the IR to JIT machine code. After this, `get_function_ptr` works.
     pub fn compile_ir(&mut self, ir: &GobolIR) -> Result<(), String> {
         // Collect struct definitions and constructor names.
         self.type_resolver.register_structs(&ir.structs);
         for imp in &ir.impls {
+            let enum_name = imp
+                .struct_name
+                .split('<')
+                .next()
+                .unwrap_or(&imp.struct_name);
+            if self.type_resolver.is_enum(enum_name) {
+                for method in &imp.methods {
+                    if let Some(tag) = enum_variant_tag(method) {
+                        self.enum_variants
+                            .insert(method.name.clone(), (enum_name.to_string(), tag));
+                    }
+                }
+            }
             for m in &imp.methods {
                 if m.name == "new" || m.name.ends_with("::new") {
                     self.constructors.insert(imp.struct_name.clone(), true);
@@ -1745,7 +1893,6 @@ impl CraneliftBackend {
     }
 }
 
-
 impl CraneliftBackend {
     fn translate_member_access(
         &mut self,
@@ -2550,6 +2697,7 @@ impl CraneliftBackend {
             string_data: HashMap::new(),
             global_vars: HashMap::new(),
             constructors: HashMap::new(),
+            enum_variants: HashMap::new(),
             type_resolver: TypeResolver::new(),
             variadic_funcs: std::collections::HashSet::new(),
             variadic_stubs: Vec::new(),
@@ -3104,8 +3252,6 @@ impl CraneliftBackend {
     }
 }
 
-
-
 // ==================== Link options & linker detection ====================
 
 /// Options driving the final link step. Selects the right linker for the
@@ -3133,8 +3279,6 @@ pub struct LinkOptions {
     pub debugger: bool,
 }
 
-
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkSpec {
     pub name: String,
@@ -3143,8 +3287,6 @@ pub struct LinkSpec {
     pub version: Option<String>,
     pub optional: bool,
 }
-
-
 
 impl LinkOptions {
     /// Defaults for a hosted build on the current host platform.
@@ -3160,8 +3302,6 @@ impl LinkOptions {
         }
     }
 }
-
-
 
 fn link_spec_args(spec: &LinkSpec, target: &str, msvc: bool) -> Vec<String> {
     let name = spec.rename.as_deref().unwrap_or(&spec.name);
@@ -3196,8 +3336,6 @@ fn link_spec_args(spec: &LinkSpec, target: &str, msvc: bool) -> Vec<String> {
     vec![format!("-l{}", library)]
 }
 
-
-
 fn optional_link_available(spec: &LinkSpec, target: &str) -> bool {
     let requested = spec.rename.as_deref().unwrap_or(&spec.name);
     let mut candidates = Vec::new();
@@ -3220,32 +3358,282 @@ fn optional_link_available(spec: &LinkSpec, target: &str) -> bool {
     candidates.iter().any(|path| path.is_file())
 }
 
-
-
 /// The host target triple as a string (e.g. `x86_64-unknown-linux-gnu`).
 pub fn host_target_string() -> String {
     target_lexicon::HOST.to_string()
 }
-
-
 
 /// True for any Windows target triple.
 pub fn target_is_windows(target: &str) -> bool {
     target.contains("windows")
 }
 
-
-
 /// True for the MSVC ABI (Windows) target triple.
 pub fn target_is_msvc(target: &str) -> bool {
     target.contains("windows-msvc")
 }
 
-
-
 /// True for `no_std` / bare-metal targets (triple ends in `none`).
 pub fn target_is_bare_metal(target: &str) -> bool {
     target.ends_with("-none") || target.contains("unknown-none")
+}
+
+/// Append `.exe` to `name` for Windows targets when it isn't already present.
+pub fn ensure_exe_extension(target: &str, name: &str) -> String {
+    if !target_is_windows(target) {
+        return name.to_string();
+    }
+    if name.to_ascii_lowercase().ends_with(".exe") {
+        return name.to_string();
+    }
+    format!("{}.exe", name)
+}
+
+/// Kind of linker selected for a target triple.
+enum LinkerKind {
+    /// A C/C++ compiler driver (cc, gcc, gcc.exe) that both compiles `.c`
+    /// runtime sources and links the final binary in one step.
+    CcDriver,
+    /// MSVC `link.exe` — links only; C sources must be pre-compiled.
+    MsvcLink,
+    /// A raw linker for bare-metal targets (`ld` / cross-`ld`), used with a
+    /// link script and no C runtime.
+    BareLd,
+}
+
+/// Run `rustc --print sysroot` to locate the Rust installation root. Produces
+/// a clear, actionable error message when Rust isn't installed.
+pub fn rust_sysroot() -> Result<std::path::PathBuf, String> {
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|e| format!("Failed to run 'rustc --print sysroot': {}", e))?;
+    if !output.status.success() {
+        return Err(rust_not_installed_error());
+    }
+    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if s.is_empty() {
+        return Err(rust_not_installed_error());
+    }
+    Ok(std::path::PathBuf::from(s))
+}
+
+/// The friendly error shown when the Rust toolchain (and thus a linker)
+/// can't be located.
+pub fn rust_not_installed_error() -> String {
+    "linker not found\n\
+     Rust toolchain not found. Please ensure Rust is installed:\n  \
+     `https://rustup.rs/`\n\n\
+     For MSVC toolchain:\n  \
+     rustup default stable-msvc\n\n\
+     For GNU toolchain (MinGW):\n  \
+     rustup default stable-gnu"
+        .to_string()
+}
+
+fn msvc_toolchain_missing_error() -> String {
+    "MSVC C compiler not found. The MSVC link path requires a C compiler\n\
+     (cl.exe or clang-cl.exe) to compile the Gobol runtime.\n\
+     Install Visual Studio Build Tools (C++ workload) or run:\n  \
+     rustup default stable-gnu\n\
+     to use the MinGW (GNU) toolchain instead, which bundles gcc.exe."
+        .to_string()
+}
+
+/// Locate an executable on `PATH`. A minimal reimplementation of `which`.
+fn which(exe: &str) -> Option<std::path::PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let candidate = dir.join(format!("{}.exe", exe));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Locate an executable by searching the `PATH` entry found inside a
+/// `cc::Tool`-style env overlay. Used to resolve `link.exe` from the MSVC
+/// environment that `cc_discover` returns, so we find the VS linker even
+/// when the parent shell hasn't run vcvarsall.bat (the cc env carries the
+/// post-vcvarsall `PATH`).
+fn which_in_env(
+    exe: &str,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<std::path::PathBuf> {
+    let path_val = env
+        .iter()
+        .find(|(k, _)| k == std::ffi::OsStr::new("PATH"))
+        .map(|(_, v)| v)?;
+    for dir in std::env::split_paths(path_val) {
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn msvc_linker_for_tool(tool: &crate::toolchain::CcTool) -> Option<std::path::PathBuf> {
+    if !tool.is_msvc {
+        return None;
+    }
+
+    let compiler = if tool.compiler.is_file() {
+        tool.compiler.clone()
+    } else {
+        let compiler_name = tool.compiler.file_name()?.to_str()?;
+        which_in_env(compiler_name, &tool.env)?
+    };
+    let linker = compiler.with_file_name("link.exe");
+    linker.is_file().then_some(linker)
+}
+
+/// Detect the linker for a target triple string. Returns the linker path and
+/// the kind of link command to build.
+///
+/// | Target                          | Linker        | Lookup              |
+/// |---------------------------------|---------------|---------------------|
+/// | `x86_64-pc-windows-msvc`        | `link.exe`    | beside cl.exe, lld  |
+/// | `x86_64-pc-windows-gnu`         | `gcc.exe`     | sysroot/bin, PATH   |
+/// | `x86_64-unknown-linux-gnu`      | `cc` / `gcc`  | system PATH         |
+/// | `aarch64-unknown-none`          | `ld` / cross | system PATH         |
+/// | `riscv64gc-unknown-none`        | `ld` / cross | system PATH         |
+fn detect_linker(target: &str) -> Result<(std::path::PathBuf, LinkerKind), String> {
+    if target_is_bare_metal(target) {
+        // Prefer a target-prefixed cross ld (e.g. aarch64-linux-gnu-ld),
+        // falling back to the plain `ld`.
+        let arch = target.split('-').next().unwrap_or("");
+        let cross_ld = format!("{}-linux-gnu-ld", arch);
+        if let Some(p) = which(&cross_ld) {
+            return Ok((p, LinkerKind::BareLd));
+        }
+        if let Some(p) = which("ld.lld") {
+            return Ok((p, LinkerKind::BareLd));
+        }
+        if let Some(p) = which("ld") {
+            return Ok((p, LinkerKind::BareLd));
+        }
+        return Err(format!(
+            "linker not found for bare-metal target '{}': no `ld`, `ld.lld`, or `{}-linux-gnu-ld` on PATH",
+            target, arch
+        ));
+    }
+
+    let sysroot = rust_sysroot()?;
+    let bin_dir = sysroot.join("bin");
+
+    if target_is_msvc(target) {
+        // Prefer the linker beside the discovered MSVC compiler. A bare
+        // PATH search can select GNU's unrelated `link` utility (for
+        // example from an MSYS/Git installation), which also exposes a
+        // `link.exe` name on Windows.
+        if let Ok(Some(tool)) = crate::toolchain::cc_discover(target)
+            && let Some(p) = msvc_linker_for_tool(&tool)
+        {
+            return Ok((p, LinkerKind::MsvcLink));
+        }
+        // Fall back to the Rust toolchain's MSVC-compatible linker.
+        let lld_link = bin_dir.join("lld-link.exe");
+        if lld_link.exists() {
+            return Ok((lld_link, LinkerKind::MsvcLink));
+        }
+        return Err(format!(
+            "linker not found for MSVC target '{}': no compatible link.exe was found\n\
+             beside the MSVC compiler and no lld-link.exe is available in the Rust sysroot.\n\
+             Install Visual Studio with the 'Desktop development with C++' workload.",
+            target
+        ));
+    }
+
+    if target_is_windows(target) {
+        // Windows GNU (MinGW): gcc.exe from the Rust sysroot, then PATH.
+        let candidate = bin_dir.join("gcc.exe");
+        if candidate.exists() {
+            return Ok((candidate, LinkerKind::CcDriver));
+        }
+        if let Some(p) = which("gcc.exe") {
+            return Ok((p, LinkerKind::CcDriver));
+        }
+        return Err(format!(
+            "linker not found for GNU target '{}': no gcc.exe in {} or on PATH",
+            target,
+            bin_dir.display()
+        ));
+    }
+
+    // Unix / other hosted: prefer cc, then gcc, from PATH.
+    if let Some(p) = which("cc") {
+        return Ok((p, LinkerKind::CcDriver));
+    }
+    if let Some(p) = which("gcc") {
+        return Ok((p, LinkerKind::CcDriver));
+    }
+    Err(format!(
+        "linker not found for target '{}': neither cc nor gcc on PATH",
+        target
+    ))
+}
+
+/// Map a Gobol builtin call name to its runtime function.
+fn builtin_runtime(name: &str) -> Option<&'static str> {
+    // Specializations from generic monomorphization look like
+    // `debug::println__str` / `io::println__int`. Strip the module prefix and
+    // any generated type suffix (`__str`, `__int`, ...) before matching.
+    let short = name.rsplit("::").next().unwrap_or(name);
+    let base = short
+        .split_once("__")
+        .filter(|(prefix, _)| !prefix.is_empty())
+        .map_or(short, |(prefix, _)| prefix);
+    match base {
+        "print" | "_print" | "gobol_print" => Some("gobol_print"),
+        "println" | "_println" | "gobol_println" => Some("gobol_println"),
+        "eprint" | "_eprint" | "gobol_eprint" => Some("gobol_eprint"),
+        "eprintln" | "_eprintln" | "gobol_eprintln" => Some("gobol_eprintln"),
+        "read" | "_read" | "gobol_read" => Some("gobol_read"),
+        "__new_array" => Some("gobol_array_new_with_size"),
+        "gobol_args_count" => Some("gobol_args_count"),
+        "gobol_args_get" => Some("gobol_args_get"),
+        // math intrinsics
+        "sin" => Some("gobol_math_sin"),
+        "cos" => Some("gobol_math_cos"),
+        "pow" => Some("gobol_math_pow"),
+        // fs intrinsics (standalone functions)
+        "exists" => Some("gobol_fs_exists"),
+        // array intrinsics
+        "gobol_array_new" => Some("gobol_array_new"),
+        "gobol_array_new_with_size" => Some("gobol_array_new_with_size"),
+        "gobol_array_new_2d" => Some("gobol_array_new_2d"),
+        "gobol_array_add" => Some("gobol_array_add"),
+        "gobol_array_len" => Some("gobol_array_len"),
+        "gobol_array_get" => Some("gobol_array_get"),
+        "gobol_array_set" => Some("gobol_array_set"),
+        "gobol_array_elem_addr" => Some("gobol_array_elem_addr"),
+        "gobol_mem_load" => Some("gobol_mem_load"),
+        "gobol_mem_store" => Some("gobol_mem_store"),
+        // GC intrinsics
+        "gobol_gc_alloc" => Some("gobol_gc_alloc"),
+        "gobol_gc_mark" => Some("gobol_gc_mark"),
+        "gobol_gc_sweep" => Some("gobol_gc_sweep"),
+        "gobol_gc_collect" => Some("gobol_gc_collect"),
+        "gobol_gc_collect_now" => Some("gobol_gc_collect_now"),
+        "gobol_gc_alloc_count" => Some("gobol_gc_alloc_count"),
+        // thread / channel runtime
+        "gobol_thread_spawn" => Some("gobol_thread_spawn"),
+        "gobol_thread_join" => Some("gobol_thread_join"),
+        "gobol_chan_create" => Some("gobol_chan_create"),
+        "gobol_chan_send" => Some("gobol_chan_send"),
+        "gobol_chan_recv" => Some("gobol_chan_recv"),
+        "gobol_chan_destroy" => Some("gobol_chan_destroy"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -3307,6 +3695,41 @@ mod link_tests {
             generic_args: vec![],
         };
         assert_eq!(resolver.infer_type(&len), DataType::Int);
+    }
+
+    #[test]
+    fn generic_impl_return_type_uses_concrete_receiver_arguments() {
+        let mut resolver = TypeResolver::new();
+        resolver.register_structs(&[IRStruct {
+            name: "Result".to_string(),
+            generic_params: vec!["T".to_string(), "E".to_string()],
+            fields: Vec::new(),
+            attributes: Vec::new(),
+        }]);
+        let take = IRFunction {
+            name: "Result<T, E>::take".to_string(),
+            generic_params: Vec::new(),
+            generic_bounds: Vec::new(),
+            params: Vec::new(),
+            return_type: DataType::Struct("T".to_string()),
+            body: None,
+            is_main: false,
+            is_method: true,
+            struct_name: Some("Result<T, E>".to_string()),
+            attributes: Vec::new(),
+            is_variadic: false,
+        };
+        resolver.register_function_signature(&take.name, &take);
+        resolver.declare_var("result", DataType::Struct("Result<str, str>".to_string()));
+        let expression = IRExpr::MethodCall {
+            object: Box::new(IRExpr::Variable("result".to_string())),
+            method: "take".to_string(),
+            args: Vec::new(),
+            generic_args: Vec::new(),
+        };
+
+        assert_eq!(resolver.infer_type(&expression), DataType::Str);
+        assert!(resolver.contains_str(&expression));
     }
 
     #[test]
@@ -3415,283 +3838,5 @@ mod link_tests {
     #[cfg(target_arch = "x86_64")]
     fn bare_metal_x86_64_uses_elf_object_format() {
         CraneliftBackend::new_for_target("x86_64-unknown-none").unwrap();
-    }
-}
-
-
-
-/// Append `.exe` to `name` for Windows targets when it isn't already present.
-pub fn ensure_exe_extension(target: &str, name: &str) -> String {
-    if !target_is_windows(target) {
-        return name.to_string();
-    }
-    if name.to_ascii_lowercase().ends_with(".exe") {
-        return name.to_string();
-    }
-    format!("{}.exe", name)
-}
-
-
-
-/// Kind of linker selected for a target triple.
-enum LinkerKind {
-    /// A C/C++ compiler driver (cc, gcc, gcc.exe) that both compiles `.c`
-    /// runtime sources and links the final binary in one step.
-    CcDriver,
-    /// MSVC `link.exe` — links only; C sources must be pre-compiled.
-    MsvcLink,
-    /// A raw linker for bare-metal targets (`ld` / cross-`ld`), used with a
-    /// link script and no C runtime.
-    BareLd,
-}
-
-
-
-/// Run `rustc --print sysroot` to locate the Rust installation root. Produces
-/// a clear, actionable error message when Rust isn't installed.
-pub fn rust_sysroot() -> Result<std::path::PathBuf, String> {
-    let output = std::process::Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .map_err(|e| format!("Failed to run 'rustc --print sysroot': {}", e))?;
-    if !output.status.success() {
-        return Err(rust_not_installed_error());
-    }
-    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if s.is_empty() {
-        return Err(rust_not_installed_error());
-    }
-    Ok(std::path::PathBuf::from(s))
-}
-
-
-
-/// The friendly error shown when the Rust toolchain (and thus a linker)
-/// can't be located.
-pub fn rust_not_installed_error() -> String {
-    "linker not found\n\
-     Rust toolchain not found. Please ensure Rust is installed:\n  \
-     `https://rustup.rs/`\n\n\
-     For MSVC toolchain:\n  \
-     rustup default stable-msvc\n\n\
-     For GNU toolchain (MinGW):\n  \
-     rustup default stable-gnu"
-        .to_string()
-}
-
-
-
-fn msvc_toolchain_missing_error() -> String {
-    "MSVC C compiler not found. The MSVC link path requires a C compiler\n\
-     (cl.exe or clang-cl.exe) to compile the Gobol runtime.\n\
-     Install Visual Studio Build Tools (C++ workload) or run:\n  \
-     rustup default stable-gnu\n\
-     to use the MinGW (GNU) toolchain instead, which bundles gcc.exe."
-        .to_string()
-}
-
-
-
-/// Locate an executable on `PATH`. A minimal reimplementation of `which`.
-fn which(exe: &str) -> Option<std::path::PathBuf> {
-    let path_env = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_env) {
-        let candidate = dir.join(exe);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let candidate = dir.join(format!("{}.exe", exe));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-
-
-/// Locate an executable by searching the `PATH` entry found inside a
-/// `cc::Tool`-style env overlay. Used to resolve `link.exe` from the MSVC
-/// environment that `cc_discover` returns, so we find the VS linker even
-/// when the parent shell hasn't run vcvarsall.bat (the cc env carries the
-/// post-vcvarsall `PATH`).
-fn which_in_env(
-    exe: &str,
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> Option<std::path::PathBuf> {
-    let path_val = env
-        .iter()
-        .find(|(k, _)| k == std::ffi::OsStr::new("PATH"))
-        .map(|(_, v)| v)?;
-    for dir in std::env::split_paths(path_val) {
-        let candidate = dir.join(exe);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-
-
-fn msvc_linker_for_tool(tool: &crate::toolchain::CcTool) -> Option<std::path::PathBuf> {
-    if !tool.is_msvc {
-        return None;
-    }
-
-    let compiler = if tool.compiler.is_file() {
-        tool.compiler.clone()
-    } else {
-        let compiler_name = tool.compiler.file_name()?.to_str()?;
-        which_in_env(compiler_name, &tool.env)?
-    };
-    let linker = compiler.with_file_name("link.exe");
-    linker.is_file().then_some(linker)
-}
-
-
-
-/// Detect the linker for a target triple string. Returns the linker path and
-/// the kind of link command to build.
-///
-/// | Target                          | Linker        | Lookup              |
-/// |---------------------------------|---------------|---------------------|
-/// | `x86_64-pc-windows-msvc`        | `link.exe`    | beside cl.exe, lld  |
-/// | `x86_64-pc-windows-gnu`         | `gcc.exe`     | sysroot/bin, PATH   |
-/// | `x86_64-unknown-linux-gnu`      | `cc` / `gcc`  | system PATH         |
-/// | `aarch64-unknown-none`          | `ld` / cross | system PATH         |
-/// | `riscv64gc-unknown-none`        | `ld` / cross | system PATH         |
-fn detect_linker(target: &str) -> Result<(std::path::PathBuf, LinkerKind), String> {
-    if target_is_bare_metal(target) {
-        // Prefer a target-prefixed cross ld (e.g. aarch64-linux-gnu-ld),
-        // falling back to the plain `ld`.
-        let arch = target.split('-').next().unwrap_or("");
-        let cross_ld = format!("{}-linux-gnu-ld", arch);
-        if let Some(p) = which(&cross_ld) {
-            return Ok((p, LinkerKind::BareLd));
-        }
-        if let Some(p) = which("ld.lld") {
-            return Ok((p, LinkerKind::BareLd));
-        }
-        if let Some(p) = which("ld") {
-            return Ok((p, LinkerKind::BareLd));
-        }
-        return Err(format!(
-            "linker not found for bare-metal target '{}': no `ld`, `ld.lld`, or `{}-linux-gnu-ld` on PATH",
-            target, arch
-        ));
-    }
-
-    let sysroot = rust_sysroot()?;
-    let bin_dir = sysroot.join("bin");
-
-    if target_is_msvc(target) {
-        // Prefer the linker beside the discovered MSVC compiler. A bare
-        // PATH search can select GNU's unrelated `link` utility (for
-        // example from an MSYS/Git installation), which also exposes a
-        // `link.exe` name on Windows.
-        if let Ok(Some(tool)) = crate::toolchain::cc_discover(target)
-            && let Some(p) = msvc_linker_for_tool(&tool)
-        {
-            return Ok((p, LinkerKind::MsvcLink));
-        }
-        // Fall back to the Rust toolchain's MSVC-compatible linker.
-        let lld_link = bin_dir.join("lld-link.exe");
-        if lld_link.exists() {
-            return Ok((lld_link, LinkerKind::MsvcLink));
-        }
-        return Err(format!(
-            "linker not found for MSVC target '{}': no compatible link.exe was found\n\
-             beside the MSVC compiler and no lld-link.exe is available in the Rust sysroot.\n\
-             Install Visual Studio with the 'Desktop development with C++' workload.",
-            target
-        ));
-    }
-
-    if target_is_windows(target) {
-        // Windows GNU (MinGW): gcc.exe from the Rust sysroot, then PATH.
-        let candidate = bin_dir.join("gcc.exe");
-        if candidate.exists() {
-            return Ok((candidate, LinkerKind::CcDriver));
-        }
-        if let Some(p) = which("gcc.exe") {
-            return Ok((p, LinkerKind::CcDriver));
-        }
-        return Err(format!(
-            "linker not found for GNU target '{}': no gcc.exe in {} or on PATH",
-            target,
-            bin_dir.display()
-        ));
-    }
-
-    // Unix / other hosted: prefer cc, then gcc, from PATH.
-    if let Some(p) = which("cc") {
-        return Ok((p, LinkerKind::CcDriver));
-    }
-    if let Some(p) = which("gcc") {
-        return Ok((p, LinkerKind::CcDriver));
-    }
-    Err(format!(
-        "linker not found for target '{}': neither cc nor gcc on PATH",
-        target
-    ))
-}
-
-
-
-/// Map a Gobol builtin call name to its runtime function.
-fn builtin_runtime(name: &str) -> Option<&'static str> {
-    // Specializations from generic monomorphization look like
-    // `debug::println__str` / `io::println__int`. Strip the module prefix and
-    // any generated type suffix (`__str`, `__int`, ...) before matching.
-    let short = name.rsplit("::").next().unwrap_or(name);
-    let base = short
-        .split_once("__")
-        .filter(|(prefix, _)| !prefix.is_empty())
-        .map_or(short, |(prefix, _)| prefix);
-    match base {
-        "print" | "_print" | "gobol_print" => Some("gobol_print"),
-        "println" | "_println" | "gobol_println" => Some("gobol_println"),
-        "eprint" | "_eprint" | "gobol_eprint" => Some("gobol_eprint"),
-        "eprintln" | "_eprintln" | "gobol_eprintln" => Some("gobol_eprintln"),
-        "read" | "_read" | "gobol_read" => Some("gobol_read"),
-        "__new_array" => Some("gobol_array_new_with_size"),
-        "gobol_args_count" => Some("gobol_args_count"),
-        "gobol_args_get" => Some("gobol_args_get"),
-        // math intrinsics
-        "sin" => Some("gobol_math_sin"),
-        "cos" => Some("gobol_math_cos"),
-        "pow" => Some("gobol_math_pow"),
-        // fs intrinsics (standalone functions)
-        "exists" => Some("gobol_fs_exists"),
-        // array intrinsics
-        "gobol_array_new" => Some("gobol_array_new"),
-        "gobol_array_new_with_size" => Some("gobol_array_new_with_size"),
-        "gobol_array_new_2d" => Some("gobol_array_new_2d"),
-        "gobol_array_add" => Some("gobol_array_add"),
-        "gobol_array_len" => Some("gobol_array_len"),
-        "gobol_array_get" => Some("gobol_array_get"),
-        "gobol_array_set" => Some("gobol_array_set"),
-        "gobol_array_elem_addr" => Some("gobol_array_elem_addr"),
-        "gobol_mem_load" => Some("gobol_mem_load"),
-        "gobol_mem_store" => Some("gobol_mem_store"),
-        // GC intrinsics
-        "gobol_gc_alloc" => Some("gobol_gc_alloc"),
-        "gobol_gc_mark" => Some("gobol_gc_mark"),
-        "gobol_gc_sweep" => Some("gobol_gc_sweep"),
-        "gobol_gc_collect" => Some("gobol_gc_collect"),
-        "gobol_gc_collect_now" => Some("gobol_gc_collect_now"),
-        "gobol_gc_alloc_count" => Some("gobol_gc_alloc_count"),
-        // thread / channel runtime
-        "gobol_thread_spawn" => Some("gobol_thread_spawn"),
-        "gobol_thread_join" => Some("gobol_thread_join"),
-        "gobol_chan_create" => Some("gobol_chan_create"),
-        "gobol_chan_send" => Some("gobol_chan_send"),
-        "gobol_chan_recv" => Some("gobol_chan_recv"),
-        "gobol_chan_destroy" => Some("gobol_chan_destroy"),
-        _ => None,
     }
 }

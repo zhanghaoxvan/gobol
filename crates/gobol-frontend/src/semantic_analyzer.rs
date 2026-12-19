@@ -44,8 +44,6 @@ fn parse_generic_type_arguments(name: &str) -> Vec<String> {
     args
 }
 
-
-
 fn parse_data_type_name(name: &str) -> DataType {
     let name = name.trim();
     match name {
@@ -60,8 +58,6 @@ fn parse_data_type_name(name: &str) -> DataType {
         _ => DataType::Struct(name.to_string()),
     }
 }
-
-
 
 fn resolve_enum_payload_type(
     scrutinee: &DataType,
@@ -95,15 +91,11 @@ fn resolve_enum_payload_type(
         .unwrap_or_else(|| declared.clone())
 }
 
-
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BuildMode {
     Debug,
     Release,
 }
-
-
 
 pub struct SemanticAnalyzer {
     env: Environment,
@@ -169,8 +161,6 @@ pub struct SemanticAnalyzer {
     match_bindings: Vec<HashMap<String, DataType>>,
 }
 
-
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternLink {
     pub name: String,
@@ -179,8 +169,6 @@ pub struct ExternLink {
     pub version: Option<String>,
     pub optional: bool,
 }
-
-
 
 /// Registered trait method signature for validation
 #[derive(Debug, Clone)]
@@ -192,8 +180,6 @@ struct TraitMethodSig {
     return_type: DataType,
 }
 
-
-
 /// Registered trait definition for `impl Trait for Type` validation
 #[derive(Debug, Clone)]
 struct TraitDefInfo {
@@ -201,8 +187,6 @@ struct TraitDefInfo {
     methods: Vec<TraitMethodSig>,
     generic_params: Vec<String>,
 }
-
-
 
 impl SemanticAnalyzer {
     pub fn new() -> Self {
@@ -2251,16 +2235,11 @@ impl SemanticAnalyzer {
     }
 }
 
-
-
 impl Default for SemanticAnalyzer {
     fn default() -> Self {
         Self::new()
     }
 }
-
-
-
 
 // These tests are for macOS and will not be used unless something went wrong with macOS
 #[cfg(test)]

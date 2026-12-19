@@ -1,50 +1,32 @@
-
-
 use clap::{CommandFactory, Parser, Subcommand};
-
 
 use colored::*;
 
-
 use git2::{Repository, ResetType};
-
 
 use gobol_cli as gobol;
 
-
 use serde::{Deserialize, Serialize};
-
 
 use std::collections::{HashMap, HashSet};
 
-
 use std::fs;
-
 
 use std::io::{self, Write};
 
-
 use std::path::{Path, PathBuf};
 
-
 use std::process;
-
-
 
 // ============ 常量 ============
 
 const GRAPE_TOML: &str = "grape.toml";
 
-
 const GRAPE_LOCK: &str = "grape.lock";
-
 
 const GRAPE_ERR: &str = "grape.err";
 
-
 const LIB_DIR: &str = "lib";
-
-
 
 // ============ 错误处理 ============
 
@@ -61,29 +43,36 @@ pub enum GrapeError {
     NetworkError { dep: String, reason: String },
 }
 
-
-
-fn collect_dependency_manifests(config: &GrapeToml) -> Result<GrapeToml> {
-    fn collect(config: &GrapeToml, visited: &mut HashSet<PathBuf>) -> Result<GrapeToml> {
+fn collect_dependency_manifests(config: &GrapeToml, project_root: &Path) -> Result<GrapeToml> {
+    fn collect(
+        config: &GrapeToml,
+        project_root: &Path,
+        visited: &mut HashSet<PathBuf>,
+    ) -> Result<GrapeToml> {
         let mut effective = config.clone();
-        for spec in config.dependencies.values() {
-            let manifest = spec.local_path().join(GRAPE_TOML);
+        for (name, spec) in &config.dependencies {
+            validate_dependency(name, spec)?;
+            let package_root = spec.package_root(project_root);
+            if spec.path.is_some() {
+                effective.dependencies.get_mut(name).unwrap().path =
+                    Some(package_root.to_string_lossy().into_owned());
+            }
+            let manifest = package_root.join(GRAPE_TOML);
             if !manifest.exists() {
                 continue;
             }
-            if !visited.insert(manifest.clone()) {
+            let manifest_key = fs::canonicalize(&manifest).map_err(GrapeError::Io)?;
+            if !visited.insert(manifest_key) {
                 continue;
             }
-            let nested = collect(&read_grape_toml_at(&manifest)?, visited)?;
+            let nested = collect(&read_grape_toml_at(&manifest)?, &package_root, visited)?;
             effective = merge_grape_toml(&effective, &nested);
         }
         Ok(effective)
     }
 
-    collect(config, &mut HashSet::new())
+    collect(config, project_root, &mut HashSet::new())
 }
-
-
 
 impl std::fmt::Display for GrapeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,15 +92,9 @@ impl std::fmt::Display for GrapeError {
     }
 }
 
-
-
 impl std::error::Error for GrapeError {}
 
-
-
 type Result<T> = std::result::Result<T, GrapeError>;
-
-
 
 // ============ 数据结构 ============
 
@@ -129,8 +112,6 @@ pub struct GrapeToml {
     pub optimize: Option<gobol::config::OptimizeConfig>,
 }
 
-
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Project {
     pub name: String,
@@ -143,17 +124,17 @@ pub struct Project {
     pub license: Option<String>,
 }
 
-
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DependencySpec {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tag: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional: Option<bool>,
 }
-
-
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GrapeLock {
@@ -161,16 +142,12 @@ pub struct GrapeLock {
     pub packages: HashMap<String, LockedPackage>,
 }
 
-
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LockedPackage {
     pub repo: String,
     pub tag: String,
     pub commit: String,
 }
-
-
 
 // ============ 路径工具 ============
 
@@ -185,21 +162,15 @@ fn target_dir() -> PathBuf {
     PathBuf::from("target")
 }
 
-
-
 /// Base directory for cached packages: `target/grape/packages/`
 fn packages_dir() -> PathBuf {
     target_dir().join("grape").join("packages")
 }
 
-
-
 /// Project library directory: `lib/`
 fn lib_dir() -> PathBuf {
     PathBuf::from(LIB_DIR)
 }
-
-
 
 impl DependencySpec {
     fn git_url(&self) -> String {
@@ -219,13 +190,39 @@ impl DependencySpec {
         packages_dir().join(self.local_name())
     }
 
+    fn package_root(&self, project_root: &Path) -> PathBuf {
+        match &self.path {
+            Some(path) => {
+                let path = PathBuf::from(path);
+                if path.is_absolute() {
+                    path
+                } else {
+                    project_root.join(path)
+                }
+            }
+            None => self.local_path(),
+        }
+    }
+
     /// Cross-platform path to the materialised lib copy: `lib/<name>`
     fn lib_material_path(&self) -> PathBuf {
         lib_dir().join(self.local_name())
     }
 }
 
-
+fn validate_dependency(name: &str, spec: &DependencySpec) -> Result<()> {
+    let valid = match spec.path.as_deref() {
+        Some(path) => !path.trim().is_empty() && spec.repo.is_empty() && spec.tag.is_empty(),
+        None => !spec.repo.trim().is_empty() && !spec.tag.trim().is_empty(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(GrapeError::InvalidDependency(format!(
+            "'{name}' must specify either path or both repo and tag"
+        )))
+    }
+}
 
 // ============ 错误日志 ============
 
@@ -239,16 +236,12 @@ fn log_failed_dep(name: &str, reason: &str) {
         .and_then(|mut f| f.write_all(entry.as_bytes()));
 }
 
-
-
 fn chrono_or_now() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| format!("{}", d.as_secs()))
         .unwrap_or_else(|_| "0".to_string())
 }
-
-
 
 /// Print previously failed dependencies, then remove the error log.
 fn report_failed_deps() {
@@ -286,7 +279,6 @@ Examples:
   grape build --release -o myapp"
 )]
 
-
 struct GrapeCli {
     /// Show the version (same as `grape version`)
     #[arg(long = "version", hide = true)]
@@ -295,8 +287,6 @@ struct GrapeCli {
     #[command(subcommand)]
     command: Option<Commands>,
 }
-
-
 
 #[derive(Debug, Subcommand)]
 enum Commands {
@@ -341,8 +331,6 @@ enum Commands {
     /// Show the version
     Version,
 }
-
-
 
 /// Build options shared by `grape run`, `grape build` and `grape debug`,
 /// BEFORE merging with the `[build]` section of grape.toml. Tokens after a
@@ -403,8 +391,6 @@ struct BuildArgs {
     program_args: Vec<String>,
 }
 
-
-
 fn main() {
     let cli = GrapeCli::parse();
 
@@ -446,8 +432,6 @@ fn main() {
     report_failed_deps();
 }
 
-
-
 // ============ 命令实现 ============
 
 fn cmd_init() -> Result<()> {
@@ -482,7 +466,7 @@ fn cmd_init() -> Result<()> {
         project: Project {
             name: project_name,
             version: "0.1.0".to_string(),
-            entry: Some("main.gbl".to_string()),
+            entry: Some("src/main.gbl".to_string()),
             authors,
             description: None,
             license: None,
@@ -495,30 +479,28 @@ fn cmd_init() -> Result<()> {
     let toml_str = toml::to_string_pretty(&config).map_err(|e| GrapeError::Toml(e.to_string()))?;
     fs::write(GRAPE_TOML, toml_str).map_err(GrapeError::Io)?;
     fs::create_dir_all(packages_dir()).map_err(GrapeError::Io)?;
-    fs::create_dir_all(lib_dir()).map_err(GrapeError::Io)?;
+    fs::create_dir_all("src").map_err(GrapeError::Io)?;
 
     println!(" Project initialized successfully");
 
-    if !Path::new("main.gbl").exists() {
+    if !Path::new("src/main.gbl").exists() {
         let content = r#"
 func main() {
     io::println("Hello, World!");
 }
 "#;
-        fs::write("main.gbl", content).map_err(GrapeError::Io)?;
-        println!("✓ Created example entry file: main.gbl");
+        fs::write("src/main.gbl", content).map_err(GrapeError::Io)?;
+        println!("✓ Created example entry file: src/main.gbl");
     }
 
     println!("\nNext steps:");
     println!("  1. Edit grape.toml to configure your project");
-    println!("  2. Add your own gobol modules in lib/ (e.g. lib/utils.gbl)");
+    println!("  2. Add your Gobol modules in src/ (e.g. src/utils.gbl)");
     println!("  3. Add dependencies: grape add user/repo@tag");
     println!("  4. Run your program: grape run");
 
     Ok(())
 }
-
-
 
 fn cmd_add(deps: &[String], optional: bool) -> Result<()> {
     let mut config = read_grape_toml()?;
@@ -554,6 +536,7 @@ fn cmd_add(deps: &[String], optional: bool) -> Result<()> {
         let spec = DependencySpec {
             repo: repo.to_string(),
             tag: tag.to_string(),
+            path: None,
             optional: if optional { Some(true) } else { None },
         };
 
@@ -588,8 +571,6 @@ fn cmd_add(deps: &[String], optional: bool) -> Result<()> {
     Ok(())
 }
 
-
-
 fn cmd_remove(names: &[String]) -> Result<()> {
     let mut config = read_grape_toml()?;
 
@@ -619,8 +600,6 @@ fn cmd_remove(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-
-
 fn cmd_update(name: Option<&str>, use_latest: bool) -> Result<()> {
     let mut config = read_grape_toml()?;
 
@@ -646,6 +625,11 @@ fn cmd_update(name: Option<&str>, use_latest: bool) -> Result<()> {
     let mut any_change = false;
 
     for (name, mut spec) in deps_to_update {
+        if let Some(path) = &spec.path {
+            println!("  Using local path dependency {}: {}", name, path);
+            continue;
+        }
+
         if use_latest {
             match fetch_latest_tag(&spec.repo) {
                 Ok(latest_tag) if latest_tag != spec.tag => {
@@ -698,8 +682,6 @@ fn cmd_update(name: Option<&str>, use_latest: bool) -> Result<()> {
     Ok(())
 }
 
-
-
 fn cmd_list() -> Result<()> {
     let config = read_grape_toml()?;
 
@@ -716,21 +698,29 @@ fn cmd_list() -> Result<()> {
         } else {
             ""
         };
-        println!("     {} = {}{}", name, spec.repo, optional);
-        println!("       tag: {}", spec.tag);
-
-        let local_path = spec.local_path();
-        if local_path.exists() {
-            println!("        Downloaded");
+        if let Some(path) = &spec.path {
+            println!("     {} = path: {}{}", name, path, optional);
+            let package_path = spec.package_root(Path::new("."));
+            if package_path.exists() {
+                println!("        Local path available");
+            } else {
+                println!("        Local path not found");
+            }
         } else {
-            println!("        Not downloaded (run 'grape update' to download)");
+            println!("     {} = {}{}", name, spec.repo, optional);
+            println!("       tag: {}", spec.tag);
+
+            let local_path = spec.local_path();
+            if local_path.exists() {
+                println!("        Downloaded");
+            } else {
+                println!("        Not downloaded (run 'grape update' to download)");
+            }
         }
     }
 
     Ok(())
 }
-
-
 
 // ============ cmd_run — build + optionally execute ============
 
@@ -739,13 +729,9 @@ fn cmd_run(args: &BuildArgs) -> Result<()> {
     build_project(args, false)
 }
 
-
-
 fn cmd_debug(args: &BuildArgs) -> Result<()> {
     build_project(&apply_debug_profile(args), false)
 }
-
-
 
 /// Apply the debug profile: always a debug build with debugger
 /// instrumentation. The profile wins over an explicit `--release` — the old
@@ -758,8 +744,6 @@ fn apply_debug_profile(args: &BuildArgs) -> BuildArgs {
     debug_args.debugger = true;
     debug_args
 }
-
-
 
 // ============ cmd_build — independent build command ============
 
@@ -855,11 +839,12 @@ fn build_project(args: &BuildArgs, compile_only: bool) -> Result<()> {
 
     // Resolve dependencies into lib/<name>/
     println!("[2/{stage_count}] Resolving dependencies");
-    let mut resolved_deps: HashSet<String> = HashSet::new();
-    resolve_dependencies(&config, &mut resolved_deps, cli.verbose)?;
-    let effective_config = collect_dependency_manifests(&config)?;
+    let project_root = std::env::current_dir().map_err(GrapeError::Io)?;
+    let mut resolved_deps: HashSet<PathBuf> = HashSet::new();
+    resolve_dependencies(&config, &project_root, &mut resolved_deps, cli.verbose)?;
+    let effective_config = collect_dependency_manifests(&config, &project_root)?;
 
-    let mut lib_paths = build_lib_paths(&effective_config);
+    let mut lib_paths = build_lib_paths(&effective_config, &project_root)?;
 
     // Always include the std library path so that `import std` resolves
     // correctly regardless of where the project lives.
@@ -1011,8 +996,6 @@ fn build_project(args: &BuildArgs, compile_only: bool) -> Result<()> {
     Ok(())
 }
 
-
-
 /// Run a freshly built binary. On the host target it is executed directly;
 /// for cross-compiled targets an appropriate QEMU is invoked automatically
 /// (`qemu-<arch>` for Linux user targets, `qemu-system-<arch> -kernel` for
@@ -1101,8 +1084,6 @@ fn run_compiled_binary(
     Ok(())
 }
 
-
-
 fn normalize_breakpoints(values: &[String]) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for value in values {
@@ -1125,8 +1106,6 @@ fn normalize_breakpoints(values: &[String]) -> Result<Vec<String>> {
     lines.dedup();
     Ok(lines.into_iter().map(|line| line.to_string()).collect())
 }
-
-
 
 fn cmd_clean() -> Result<()> {
     println!("Cleaning build artifacts and cached packages...");
@@ -1158,22 +1137,16 @@ fn cmd_clean() -> Result<()> {
     Ok(())
 }
 
-
-
 // ============ 辅助函数 ============
 
 fn read_grape_toml() -> Result<GrapeToml> {
     read_grape_toml_at(Path::new(GRAPE_TOML))
 }
 
-
-
 fn read_grape_toml_at(path: &Path) -> Result<GrapeToml> {
     let contents = fs::read_to_string(path).map_err(GrapeError::Io)?;
     toml::from_str(&contents).map_err(|e| GrapeError::Toml(format!("{}: {}", path.display(), e)))
 }
-
-
 
 /// Merge a package manifest with a nested manifest. Values from `lower`
 /// override values from `upper`; dependency tables are merged recursively.
@@ -1220,14 +1193,10 @@ fn merge_grape_toml(upper: &GrapeToml, lower: &GrapeToml) -> GrapeToml {
     }
 }
 
-
-
 fn save_grape_toml(config: &GrapeToml) -> Result<()> {
     let toml_str = toml::to_string_pretty(config).map_err(|e| GrapeError::Toml(e.to_string()))?;
     fs::write(GRAPE_TOML, toml_str).map_err(GrapeError::Io)
 }
-
-
 
 fn read_lock_file() -> Result<GrapeLock> {
     if !Path::new(GRAPE_LOCK).exists() {
@@ -1240,19 +1209,19 @@ fn read_lock_file() -> Result<GrapeLock> {
     toml::from_str(&contents).map_err(|e| GrapeError::Toml(e.to_string()))
 }
 
-
-
 fn save_lock_file(lock: &GrapeLock) -> Result<()> {
     let toml_str = toml::to_string_pretty(lock).map_err(|e| GrapeError::Toml(e.to_string()))?;
     fs::write(GRAPE_LOCK, toml_str).map_err(GrapeError::Io)
 }
 
-
-
 fn update_lock_file(config: &GrapeToml) -> Result<()> {
     let mut lock = read_lock_file()?;
 
     for (name, spec) in &config.dependencies {
+        if spec.path.is_some() {
+            lock.packages.remove(name);
+            continue;
+        }
         let local_path = spec.local_path();
         if local_path.exists()
             && let Ok(commit) = get_current_commit(&local_path)
@@ -1271,12 +1240,13 @@ fn update_lock_file(config: &GrapeToml) -> Result<()> {
     save_lock_file(&lock)
 }
 
-
-
 fn verify_lock_file(config: &GrapeToml) -> Result<()> {
     let lock = read_lock_file()?;
 
     for (name, spec) in &config.dependencies {
+        if spec.path.is_some() {
+            continue;
+        }
         if let Some(locked) = lock.packages.get(name)
             && locked.tag != spec.tag
         {
@@ -1291,54 +1261,62 @@ fn verify_lock_file(config: &GrapeToml) -> Result<()> {
     Ok(())
 }
 
-
-
 // ============ 依赖解析 ============
 
 fn resolve_dependencies(
     config: &GrapeToml,
-    resolved: &mut HashSet<String>,
+    project_root: &Path,
+    resolved: &mut HashSet<PathBuf>,
     verbose: bool,
 ) -> Result<()> {
-    let _ = verbose;
     for (name, spec) in &config.dependencies {
-        if !resolved.insert(name.clone()) {
-            continue; // cycle detected
-        }
-
-        let cache_path = spec.local_path();
-        if !cache_path.exists() {
-            match download_package(spec) {
-                Ok(()) => {}
-                Err(e) => {
-                    let msg = format!("{}", e);
-                    eprintln!("   Failed to download {}: {}", name, msg.red());
-                    log_failed_dep(name, &msg);
-                    continue; // don't block the build for one failed dep
+        validate_dependency(name, spec)?;
+        let package_root = spec.package_root(project_root);
+        if spec.path.is_none() {
+            if !package_root.exists() {
+                match download_package(spec) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let msg = format!("{}", e);
+                        eprintln!("   Failed to download {}: {}", name, msg.red());
+                        log_failed_dep(name, &msg);
+                        continue; // don't block the build for one failed dep
+                    }
                 }
             }
+
+            // Materialise Git dependencies into the legacy lib/<name>/ location.
+            let lib_dest = spec.lib_material_path();
+            if !lib_dest.exists()
+                && let Err(e) = fs::create_dir_all(&lib_dest)
+            {
+                eprintln!("Warning: could not create {}: {}", lib_dest.display(), e);
+            }
+        } else if !package_root.is_dir() {
+            return Err(GrapeError::NotFound(format!(
+                "Local dependency '{}' path is not a directory: {}",
+                name,
+                package_root.display()
+            )));
         }
 
-        // Materialise into lib/<name>/
-        let lib_dest = spec.lib_material_path();
-        if !lib_dest.exists()
-            && let Err(e) = fs::create_dir_all(&lib_dest)
-        {
-            eprintln!("Warning: could not create {}: {}", lib_dest.display(), e);
+        let package_root = fs::canonicalize(&package_root).map_err(GrapeError::Io)?;
+        if !resolved.insert(package_root.clone()) {
+            continue;
         }
 
-        // Recurse into sub-package
-        let sub_toml = cache_path.join(GRAPE_TOML);
+        if verbose {
+            println!("   Resolved {} from {}", name, package_root.display());
+        }
+
+        let sub_toml = package_root.join(GRAPE_TOML);
         if sub_toml.exists() {
             let sub_config = read_grape_toml_at(&sub_toml)?;
-            let effective = merge_grape_toml(config, &sub_config);
-            resolve_dependencies(&effective, resolved, verbose)?;
+            resolve_dependencies(&sub_config, &package_root, resolved, verbose)?;
         }
     }
     Ok(())
 }
-
-
 
 // ============ 包下载 ============
 
@@ -1371,8 +1349,6 @@ fn download_package(spec: &DependencySpec) -> Result<()> {
     }
 }
 
-
-
 fn clone_tag_shallow(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     let status = std::process::Command::new("git")
         .args([
@@ -1396,8 +1372,6 @@ fn clone_tag_shallow(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> 
         )))
     }
 }
-
-
 
 fn clone_tag_full(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     let repo = Repository::clone(git_url, target_dir).map_err(GrapeError::Git)?;
@@ -1431,8 +1405,6 @@ fn clone_tag_full(git_url: &str, tag: &str, target_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-
-
 fn get_current_commit(repo_path: &Path) -> Result<String> {
     let repo = Repository::open(repo_path).map_err(GrapeError::Git)?;
     let head = repo.head().map_err(GrapeError::Git)?;
@@ -1441,8 +1413,6 @@ fn get_current_commit(repo_path: &Path) -> Result<String> {
         .ok_or_else(|| GrapeError::NotFound("No commit found".to_string()))?;
     Ok(commit_id.to_string())
 }
-
-
 
 // ============ Tag 验证与获取 ============
 
@@ -1463,8 +1433,6 @@ fn tag_exists_remote(spec: &DependencySpec) -> bool {
         }
     }
 }
-
-
 
 /// Fetch the latest tag from a GitHub repository using `git ls-remote`.
 fn fetch_latest_tag(repo: &str) -> std::result::Result<String, String> {
@@ -1502,8 +1470,6 @@ fn fetch_latest_tag(repo: &str) -> std::result::Result<String, String> {
     Ok(tags[0].to_string())
 }
 
-
-
 fn compare_tags(a: &str, b: &str) -> std::cmp::Ordering {
     let a_clean = a.trim_start_matches('v');
     let b_clean = b.trim_start_matches('v');
@@ -1519,8 +1485,6 @@ fn compare_tags(a: &str, b: &str) -> std::cmp::Ordering {
 
     a_parts.cmp(&b_parts)
 }
-
-
 
 // ============ 库路径构建 ============
 
@@ -1595,8 +1559,6 @@ fn find_std_path() -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-
-
 fn install_std_paths(install_dir: &Path) -> Vec<PathBuf> {
     [install_dir.join("lib"), install_dir.to_path_buf()]
         .into_iter()
@@ -1604,17 +1566,41 @@ fn install_std_paths(install_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-
-
-fn build_lib_paths(config: &GrapeToml) -> Vec<PathBuf> {
+fn build_lib_paths(config: &GrapeToml, project_root: &Path) -> Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = Vec::new();
 
-    // Local project lib/ directory.
-    if lib_dir().exists() {
-        paths.push(lib_dir());
+    let project_src = project_root.join("src");
+    if project_src.is_dir() {
+        paths.push(project_src);
+    }
+
+    // Keep supporting modules in the legacy project lib/ directory.
+    let project_lib = project_root.join(lib_dir());
+    if project_lib.is_dir() {
+        paths.push(project_lib);
     }
 
     for (var_name, spec) in &config.dependencies {
+        validate_dependency(var_name, spec)?;
+        if spec.path.is_some() {
+            let package_root = spec.package_root(project_root);
+            if !package_root.is_dir() {
+                return Err(GrapeError::NotFound(format!(
+                    "Local dependency '{}' path is not a directory: {}",
+                    var_name,
+                    package_root.display()
+                )));
+            }
+            let src = package_root.join("src");
+            if src.is_dir() && !paths.contains(&src) {
+                paths.push(src);
+            }
+            if !paths.contains(&package_root) {
+                paths.push(package_root);
+            }
+            continue;
+        }
+
         // Preference 1: materialised lib/<name>/
         let mat = spec.lib_material_path();
         if mat.exists() {
@@ -1634,13 +1620,13 @@ fn build_lib_paths(config: &GrapeToml) -> Vec<PathBuf> {
         }
 
         // legacy: direct lib/<name> for compat
-        let legacy_lib = lib_dir().join(var_name);
+        let legacy_lib = project_root.join(lib_dir()).join(var_name);
         if legacy_lib.exists() && !paths.contains(&legacy_lib) {
             paths.push(legacy_lib);
         }
     }
 
-    paths
+    Ok(paths)
 }
 
 // ============ 测试 ============
@@ -1656,6 +1642,7 @@ mod tests {
         let spec = DependencySpec {
             repo: "test/repo".to_string(),
             tag: "1.0.0".to_string(),
+            path: None,
             optional: None,
         };
         assert_eq!(spec.git_url(), "https://github.com/test/repo.git");
@@ -1675,6 +1662,7 @@ mod tests {
         let spec = DependencySpec {
             repo: "github/user/my-lib".to_string(),
             tag: "v2.0.0".to_string(),
+            path: None,
             optional: None,
         };
         let p = spec.local_path();
@@ -1727,6 +1715,7 @@ mod tests {
                     DependencySpec {
                         repo: "test/repo".into(),
                         tag: "1.0.0".into(),
+                        path: None,
                         optional: None,
                     },
                 );
@@ -1735,7 +1724,7 @@ mod tests {
             build: None,
             optimize: None,
         };
-        let paths = build_lib_paths(&config);
+        let paths = build_lib_paths(&config, Path::new(".")).unwrap();
         // All paths must be relative (no hardcoded separators).
         for p in &paths {
             assert!(p.is_relative(), "expected relative path, got {:?}", p);
@@ -1753,6 +1742,77 @@ mod tests {
         )
         .expect("dependency manifest without entry should parse");
         assert_eq!(config.project.entry, None);
+    }
+
+    #[test]
+    fn path_dependencies_load_src_and_resolve_nested_paths_from_the_package() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("grape-path-deps-{unique}"));
+        let app = root.join("app");
+        let http = root.join("http");
+        let common = root.join("common");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::create_dir_all(http.join("src")).unwrap();
+        fs::create_dir_all(common.join("src")).unwrap();
+        fs::write(
+            app.join(GRAPE_TOML),
+            format!(
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.gbl\"\n[dependencies]\nhttp = {{ path = \"{}\" }}\n",
+                Path::new("../http").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            http.join(GRAPE_TOML),
+            "[project]\nname = \"http\"\nversion = \"0.1.0\"\n[dependencies]\ncommon = { path = \"../common\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            common.join(GRAPE_TOML),
+            "[project]\nname = \"common\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let config = read_grape_toml_at(&app.join(GRAPE_TOML)).unwrap();
+        let mut resolved = HashSet::new();
+        resolve_dependencies(&config, &app, &mut resolved, false).unwrap();
+        assert!(resolved.contains(&fs::canonicalize(&http).unwrap()));
+        assert!(resolved.contains(&fs::canonicalize(&common).unwrap()));
+
+        let effective = collect_dependency_manifests(&config, &app).unwrap();
+        let paths = build_lib_paths(&effective, &app).unwrap();
+        let includes_path = |expected: &Path| {
+            let expected = fs::canonicalize(expected).unwrap();
+            paths
+                .iter()
+                .any(|path| fs::canonicalize(path).ok().as_ref() == Some(&expected))
+        };
+        assert!(includes_path(&http.join("src")));
+        assert!(includes_path(&common.join("src")));
+        assert!(includes_path(&http));
+        assert!(includes_path(&common));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_dependency_manifest_deserializes_without_git_fields() {
+        let config: GrapeToml = toml::from_str(
+            r#"
+                [project]
+                name = "app"
+                version = "0.1.0"
+                [dependencies]
+                http = { path = "../http" }
+            "#,
+        )
+        .unwrap();
+        let spec = &config.dependencies["http"];
+        assert_eq!(spec.path.as_deref(), Some("../http"));
+        assert!(validate_dependency("http", spec).is_ok());
     }
 
     #[test]

@@ -615,6 +615,7 @@ dependencies = [
  "gobol-frontend",
  "serde",
  "tokio",
+ "toml",
  "tower-lsp",
  "url",
 ]

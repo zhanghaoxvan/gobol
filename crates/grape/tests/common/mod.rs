@@ -90,8 +90,8 @@ pub fn init_project(tag: &str) -> PathBuf {
         "grape init should write grape.toml"
     );
     assert!(
-        dir.join("main.gbl").exists(),
-        "grape init should write the example main.gbl"
+        dir.join("src").join("main.gbl").exists(),
+        "grape init should write the example src/main.gbl"
     );
     dir
 }

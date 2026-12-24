@@ -137,8 +137,8 @@ grape run
 grape debug -b 12,20
 # At the prompt: s = step, c = continue, b/d <line> = add/remove breakpoint, q = quit
 
-# Compile to native binary / 编译为原生二进制
-grape run --compile
+# Build to a native binary / 编译为原生二进制
+grape build
 
 # Clean build artifacts and cached packages / 清理编译产物与缓存包
 grape clean
@@ -189,7 +189,7 @@ gobol build example.gbl --verbose
 ./example
 
 # Compile to native binary / 编译为原生二进制
-gobol example.gbl --compile -o myapp
+gobol build example.gbl -o myapp
 ./myapp
 ```
 

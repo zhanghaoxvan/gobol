@@ -143,10 +143,10 @@ val name = "Gobol"     // Inferred as str / 推导为 str
 
 ### 3.3 Destructuring / 解构
 
-```gobol
-val (a, b) = (1, 2);
-val Point { x, y } = p;
-```
+Tuple and struct declaration destructuring is not yet supported. Use ordinary
+variable declarations or match pattern bindings instead.
+
+元组或结构体声明解构尚未支持。请使用普通变量声明或 `match` 模式绑定。
 
 ---
 
@@ -243,12 +243,19 @@ Lambda type parameters may be written after `lambda`, for example
 func identity<T>(x: T): T {
     x
 }
+
+func add<T: std::ops::Add>(a: T, b: T): T {
+    a + b
+}
 ```
 
-Generic functions currently support type parameters without trait bounds. The
-`T: Trait` constraint syntax is not implemented yet.
+Generic function parameters support trait bounds. Fully qualified trait names
+and multiple bounds are supported, for example
+`T: std::ops::Add + std::cmp::Eq`. Calls must provide types that implement every
+declared bound.
 
-泛型函数目前支持不带 trait 约束的类型参数；`T: Trait` 约束语法尚未实现。
+泛型函数参数支持 trait约束；可以使用完整限定 trait 名称和多个约束，例如
+`T: std::ops::Add + std::cmp::Eq`。调用时实参类型必须实现所有声明的约束。
 
 ---
 
@@ -413,8 +420,6 @@ The `Result<T, E>` type (`std/result.gbl`) provides error handling via a tagged 
 
 | Method / 方法 | Signature / 签名 | Description / 描述 |
 |:---|:---|:---|
-| `ok(value)` | `(T) → Result<T, E>` | Create an Ok variant / 创建 Ok 变体 |
-| `err(error)` | `(E) → Result<T, E>` | Create an Err variant / 创建 Err 变体 |
 | `take(self)` | `→ T` | Unwrap value, panic if Err / 解包值，若为 Err 则 panic |
 | `value(self, default: T)` | `(T) → T` | Return value or default if Err / 返回值，出错返回默认值 |
 | `or_else(self, fallback)` | `(func(E): T) → T` | Compute fallback from error / 从错误计算回退值 |
@@ -435,7 +440,7 @@ import result;
 func read_config(): Result<int, str> {
     var raw = io::read();
     if raw.is_empty() {
-        return Result<int, str>::err("empty input");
+        return Result<int, str>::Err("empty input");
     }
     var val = parse_int(raw)?;  // If Err, return it; else unwrap
     Ok(val * 2)
@@ -703,7 +708,7 @@ debug::println("This only appears in debug builds");
 ```gobol
 import result;
 
-var ok = Result<int, str>::ok(42);
+var ok = Result<int, str>::Ok(42);
 var val = ok.take();              // 42
 var def = ok.value(0);            // 42
 ```
@@ -810,7 +815,7 @@ v.push(20);
 var x = v[0];           // 10
 
 // From array / 从数组创建
-var v2 = Vec<int>.from_array([1, 2, 3]);
+var v2 = Vec<int>::new([1, 2, 3]);
 
 // Iteration / 迭代
 for i, v in my_vec {
@@ -1074,7 +1079,7 @@ impl Point {
 // Function returning Result demonstrates the ? operator
 func safe_divide(a: int, b: int): Result<int, str> {
     if b == 0 {
-        return Result<int, str>::err("division by zero");
+        return Result<int, str>::Err("division by zero");
     }
     a / b
 }

@@ -3,6 +3,7 @@
  */
 #include "entry.h"
 #include "gc.h"
+#include <limits.h>
 
 static int gobol_argc;
 static char **gobol_argv;
@@ -86,5 +87,4 @@ int main(int argc, char **argv) {
     gobol_argv = argv;
     return (int)gbl_main();
 }
-#include <limits.h>
 

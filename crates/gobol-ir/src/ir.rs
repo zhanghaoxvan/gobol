@@ -1540,6 +1540,35 @@ impl IRBuilder {
                         }
                     }
                 }
+                let owner_name = match &obj_ty {
+                    DataType::Str => "str",
+                    DataType::Int => "int",
+                    DataType::Float => "float",
+                    DataType::Bool => "bool",
+                    DataType::Byte => "byte",
+                    DataType::Array(_) => "array",
+                    DataType::Struct(name) => name.split('<').next().unwrap_or(name),
+                    _ => "",
+                };
+                if !owner_name.is_empty() {
+                    let full = format!("{}::{}", owner_name, method);
+                    for implementation in &self.ir.impls {
+                        if implementation.struct_name == owner_name {
+                            if let Some(function) = implementation
+                                .methods
+                                .iter()
+                                .find(|function| function.name.ends_with(&format!("::{}", method)))
+                            {
+                                return function.return_type.clone();
+                            }
+                        }
+                    }
+                    for function in &self.ir.functions {
+                        if function.name == full {
+                            return function.return_type.clone();
+                        }
+                    }
+                }
                 DataType::Int
             }
             IRExpr::Binary { op, left, right } => {
@@ -2074,7 +2103,11 @@ impl AstVisitor for IRBuilder {
                         let pname = p.get_name().to_string();
                         let ty = if pname == "self" {
                             if let Some(s) = &self.current_struct {
-                                DataType::Struct(s.clone())
+                                if s == "str" {
+                                    DataType::Str
+                                } else {
+                                    DataType::Struct(s.clone())
+                                }
                             } else {
                                 self.ast_type_to_data_type(p.get_type())
                             }

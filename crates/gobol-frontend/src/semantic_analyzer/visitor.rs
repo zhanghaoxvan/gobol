@@ -1691,7 +1691,7 @@ impl AstVisitor for SemanticAnalyzer {
                     self.type_stack.pop();
                     receiver_type = Some(obj_dt.clone());
                     let member_name = member.get_member().to_string();
-                    if let DataType::Struct(struct_name) = obj_dt {
+                    if let DataType::Struct(struct_name) = &obj_dt {
                         module_name = struct_name
                             .split('<')
                             .next()
@@ -1973,6 +1973,40 @@ impl AstVisitor for SemanticAnalyzer {
                 .find(|o| o.is_some())
                 .flatten()
         });
+
+        // Generic receiver-method lookup for trait impls, including primitive
+        // receivers such as `str`. Resolve the concrete owner name rather than
+        // hard-coding a special AST/literal path.
+        let sym_data_type = if sym_data_type.is_none() {
+            if let Some(receiver_type) = receiver_type.clone() {
+                let owner_name = match &receiver_type {
+                    DataType::Str => "str".to_string(),
+                    DataType::Array(_) => "array".to_string(),
+                    DataType::Struct(name) => name.split('<').next().unwrap_or(name).to_string(),
+                    DataType::Float => "float".to_string(),
+                    DataType::Int => "int".to_string(),
+                    DataType::Bool => "bool".to_string(),
+                    DataType::Byte => "byte".to_string(),
+                    other => format!("{:?}", other),
+                };
+                let explicit_arity = node
+                    .get_arguments()
+                    .map(|args| args.len() + 1)
+                    .unwrap_or(1);
+                if self.impl_methods.contains(&(owner_name.clone(), func_name.clone(), explicit_arity)) {
+                    self.env
+                        .lookup_symbol(&format!("{}::{}", owner_name, func_name))
+                        .or_else(|| self.env.lookup_symbol(&func_name))
+                        .map(|symbol| symbol.data_type.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            sym_data_type
+        };
 
         if sym_data_type.is_none()
             && let Some(receiver_type) = &receiver_type

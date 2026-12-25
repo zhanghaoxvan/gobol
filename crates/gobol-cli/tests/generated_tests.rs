@@ -1106,6 +1106,27 @@ func main() {
     assert!(result.stdout.lines().any(|line| line == "11"));
 }
 
+#[test]
+fn test_string_trait_impl_method_call() {
+    let result = run_inline_test(
+        r#"trait TextWrap {
+    func wrap(self, left: str): str;
+}
+
+impl TextWrap for str {
+    func wrap(self, left: str): str {
+        return left + self
+    }
+}
+
+func main() {
+    io::println("hello".wrap("["))
+}"#,
+    );
+    result.assert_success();
+    assert_eq!(result.stdout.trim(), "[hello");
+}
+
 /// 用例：structs/point.gbl | 预期正常运行
 #[test]
 fn test_structs_point() {

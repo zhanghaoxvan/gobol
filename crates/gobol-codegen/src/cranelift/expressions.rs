@@ -1175,6 +1175,37 @@ impl CraneliftBackend {
                 }
                 _ => {}
             }
+
+        }
+
+        // Generic impl dispatch: derive the owner name from the receiver type
+        // and resolve `<owner>::<method>` with implicit self as the first arg.
+        let owner_name = match &obj_ty {
+            DataType::Str => "str",
+            DataType::Int => "int",
+            DataType::Float => "float",
+            DataType::Bool => "bool",
+            DataType::Byte => "byte",
+            DataType::Array(_) => "array",
+            DataType::Struct(name) => name.split('<').next().unwrap_or(name),
+            _ => "",
+        };
+        if !owner_name.is_empty() {
+            let full = format!("{}::{}", owner_name, method);
+            let obj_val = self.translate_expr(bcx, object)?;
+            let mut vals = vec![obj_val];
+            vals.append(&mut self.translate_args(bcx, args)?);
+            if let Some(sym) = self.resolve_func_symbol(&full, vals.len())
+                && let Some(fid) = self.func_ids.get(&sym)
+            {
+                let fref = self.module.declare_func_in_func(*fid, bcx.func);
+                let call = bcx.ins().call(fref, &vals);
+                return Ok(self.call_result(
+                    bcx,
+                    call,
+                    self.type_resolver.func_return_type(&full),
+                ));
+            }
         }
 
         // Struct intrinsic methods: File.open/read_all/write/close,

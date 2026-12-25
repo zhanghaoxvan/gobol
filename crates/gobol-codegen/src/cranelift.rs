@@ -491,6 +491,23 @@ impl TypeResolver {
                 if let Some(rt) = self.builtin_method_return_type(method, &obj_ty) {
                     return rt;
                 }
+                // User-defined methods on primitive and primitive-like receivers.
+                let owner_name = match &obj_ty {
+                    DataType::Str => "str",
+                    DataType::Int => "int",
+                    DataType::Float => "float",
+                    DataType::Bool => "bool",
+                    DataType::Byte => "byte",
+                    DataType::Array(_) => "array",
+                    DataType::Struct(name) => name.split('<').next().unwrap_or(name),
+                    _ => "",
+                };
+                if !owner_name.is_empty() {
+                    let full = format!("{}::{}", owner_name, method);
+                    if self.func_return_types.contains_key(&full) {
+                        return self.func_return_type(&full);
+                    }
+                }
                 // User-defined method: StructName::method
                 if let DataType::Struct(sname) = &obj_ty {
                     let full = format!("{}::{}", sname, method);

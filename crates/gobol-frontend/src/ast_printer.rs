@@ -22,6 +22,13 @@ fn print_match_pattern(pattern: &MatchPattern) {
         },
         MatchPattern::Wildcard => print!("_"),
         MatchPattern::Variable(name) => print!("{}", name),
+        MatchPattern::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            print!("{}..{}{}", start, if *inclusive { "=" } else { "" }, end);
+        }
         MatchPattern::EnumVariant {
             enum_name,
             variant_name,
@@ -865,6 +872,13 @@ impl AstVisitor for AstPrinter {
                 }
                 MatchPattern::Wildcard => print!("_"),
                 MatchPattern::Variable(name) => print!("{}", name),
+                MatchPattern::Range {
+                    start,
+                    end,
+                    inclusive,
+                } => {
+                    print!("range({}..{}{})", start, if *inclusive { "=" } else { "" }, end);
+                }
             }
             if let Some(body) = &arm.body {
                 println!();

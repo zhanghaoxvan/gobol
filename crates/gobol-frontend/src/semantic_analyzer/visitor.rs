@@ -1181,7 +1181,7 @@ impl AstVisitor for SemanticAnalyzer {
                         }
                     }
                 } else if let Some(member) = left.as_any().downcast_ref::<MemberAccess>() {
-                    // Check for self.field assignment inside impl block
+                    // `self.field = ...` inside an impl block
                     if let Some(obj) = member.get_object()
                         && let Some(obj_id) = obj.as_any().downcast_ref::<Identifier>()
                         && obj_id.get_name() == "self"
@@ -1190,6 +1190,25 @@ impl AstVisitor for SemanticAnalyzer {
                         && fields.contains_key(member.get_member())
                     {
                         is_assignable = true;
+                    }
+                    // `var_name.field = ...` where var_name is a mutable
+                    // struct-typed variable and the field exists.
+                    if !is_assignable
+                        && let Some(obj) = member.get_object()
+                        && let Some(obj_id) = obj.as_any().downcast_ref::<Identifier>()
+                        && let Some(sym) = self.env.lookup_symbol(obj_id.get_name())
+                        && sym.is_mut
+                        && let DataType::Struct(struct_name) = &sym.data_type
+                    {
+                        let base = struct_name.split('<').next().unwrap_or(struct_name);
+                        if self
+                            .struct_fields
+                            .get(struct_name)
+                            .or_else(|| self.struct_fields.get(base))
+                            .is_some_and(|fields| fields.contains_key(member.get_member()))
+                        {
+                            is_assignable = true;
+                        }
                     }
                 } else if let Some(arr_idx) = left.as_any().downcast_ref::<ArrayIndex>() {
                     // Walk nested array indices
@@ -1597,6 +1616,23 @@ impl AstVisitor for SemanticAnalyzer {
                 if let Some(obj_id) = obj.as_any().downcast_ref::<Identifier>() {
                     let obj_name = obj_id.get_name().to_string();
                     let member_name = member.get_member().to_string();
+
+                    if let Some(symbol) = self.env.lookup_symbol(&obj_name)
+                        && !symbol.is_mut
+                        && matches!(symbol.data_type, DataType::Struct(_))
+                    {
+                        let mutating = matches!(
+                            member_name.as_str(),
+                            "set" | "set_field" | "add" | "push" | "remove" | "clear"
+                                | "insert" | "write" | "mutate" | "update" | "replace"
+                        );
+                        if mutating {
+                            self.error(&format!(
+                                "Cannot call mutating method '{}' on val variable '{}'",
+                                member_name, obj_name
+                            ));
+                        }
+                    }
 
                     let is_module = self
                         .env
@@ -2370,6 +2406,25 @@ impl AstVisitor for SemanticAnalyzer {
                     self.env.declare_variable(var_name, &scrut_type, false);
                 }
 
+                // 处理整数范围模式 `a..b` / `a..=b`
+                if let MatchPattern::Range { start, end, .. } = &arm.pattern {
+                    if !matches!(
+                        scrut_type,
+                        DataType::Int | DataType::Byte | DataType::Unknown
+                    ) {
+                        self.error(&format!(
+                            "Range pattern requires an integer scrutinee, got {:?}",
+                            scrut_type
+                        ));
+                    }
+                    if start > end {
+                        self.error(&format!(
+                            "Range pattern start {} is greater than end {}",
+                            start, end
+                        ));
+                    }
+                }
+
                 // 检查 body
                 if let Some(ref body) = arm.body {
                     let arm_returns = body.as_any().downcast_ref::<Block>().is_some_and(|block| {
@@ -2410,6 +2465,44 @@ impl AstVisitor for SemanticAnalyzer {
 
                 self.env.exit_scope();
                 // arm_index += 1;
+            }
+
+            // Exhaustiveness: an enum `match` without a catch-all arm must
+            // cover every variant of the enum.
+            if let DataType::Struct(ref scrutinee_name) = scrut_type {
+                let base = scrutinee_name
+                    .split('<')
+                    .next()
+                    .unwrap_or(scrutinee_name)
+                    .to_string();
+                if let Some((variant_names, _)) = self.enum_info.get(&base).cloned() {
+                    let mut has_catch_all = false;
+                    let mut covered: Vec<String> = Vec::new();
+                    for arm in node.get_arms() {
+                        match &arm.pattern {
+                            MatchPattern::Wildcard | MatchPattern::Variable(_) => {
+                                has_catch_all = true;
+                            }
+                            MatchPattern::EnumVariant { variant_name, .. } => {
+                                covered.push(variant_name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !has_catch_all {
+                        let missing: Vec<String> = variant_names
+                            .iter()
+                            .filter(|name| !covered.contains(name))
+                            .cloned()
+                            .collect();
+                        if !missing.is_empty() {
+                            self.warning(&format!(
+                                "match is not exhaustive: missing variant(s) {}; unmatched values will panic at runtime",
+                                missing.join(", ")
+                            ));
+                        }
+                    }
+                }
             }
 
             if let Some(rt) = result_type {

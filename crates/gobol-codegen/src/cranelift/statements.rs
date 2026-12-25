@@ -345,6 +345,11 @@ impl CraneliftBackend {
             if let IRExpr::Literal(LitValue::Str(s)) = iterable {
                 return self.translate_for_string(bcx, vars, s, body);
             }
+            // String value iteration: for ch in str_var (UTF-8 aware)
+            if matches!(self.type_resolver.infer_type(iterable), DataType::Str) {
+                let str_value = self.translate_expr(bcx, iterable)?;
+                return self.translate_for_string_value(bcx, vars, str_value, body);
+            }
             // Array iteration
             self.translate_for_array(bcx, vars, iterable, body)
         })();
@@ -548,7 +553,22 @@ impl CraneliftBackend {
         body: &IRBlock,
     ) -> Result<(), String> {
         let str_ptr = self.intern_string(bcx, s);
-        let ch_name = &vars[0];
+        self.translate_for_string_value(bcx, vars, str_ptr, body)
+    }
+
+    pub(super) fn translate_for_string_value(
+        &mut self,
+        bcx: &mut FunctionBuilder,
+        vars: &[String],
+        str_ptr: ir::Value,
+        body: &IRBlock,
+    ) -> Result<(), String> {
+        let ch_name = if vars.len() >= 2 { &vars[1] } else { &vars[0] };
+        let idx_name = if vars.len() >= 2 {
+            Some(vars[0].as_str())
+        } else {
+            None
+        };
         let ch_var = self.declare_variable(bcx, ch_name, types::I64, &DataType::Str);
         let idx_var = self.declare_variable(
             bcx,
@@ -556,10 +576,15 @@ impl CraneliftBackend {
             types::I64,
             &DataType::Int,
         );
+        let user_idx_var =
+            idx_name.map(|n| self.declare_variable(bcx, n, types::I64, &DataType::Int));
         let zero = bcx.ins().iconst(types::I64, 0);
         let empty_str = self.intern_string(bcx, "");
         bcx.def_var(ch_var, empty_str);
         bcx.def_var(idx_var, zero);
+        if let Some(uiv) = user_idx_var {
+            bcx.def_var(uiv, zero);
+        }
 
         let cond_b = bcx.create_block();
         let body_b = bcx.create_block();
@@ -583,6 +608,9 @@ impl CraneliftBackend {
         let ch_code = self.call_runtime(bcx, "gobol_str_get", &[str_ptr, i]);
         let ch = self.call_runtime(bcx, "gobol_str_char", &[ch_code]);
         bcx.def_var(ch_var, ch);
+        if let Some(uiv) = user_idx_var {
+            bcx.def_var(uiv, i);
+        }
         self.loop_stack.push((end_b, incr_b));
         self.translate_block(bcx, body)?;
         self.loop_stack.pop();
@@ -597,6 +625,9 @@ impl CraneliftBackend {
         let one = bcx.ins().iconst(types::I64, 1);
         let next = bcx.ins().iadd(i, one);
         bcx.def_var(idx_var, next);
+        if let Some(uiv) = user_idx_var {
+            bcx.def_var(uiv, next);
+        }
         bcx.ins().jump(cond_b, &[]);
         bcx.seal_block(cond_b);
         bcx.seal_block(end_b);

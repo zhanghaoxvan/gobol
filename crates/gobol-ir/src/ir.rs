@@ -168,6 +168,11 @@ pub enum IRExpr {
     },
     /// Address of a named function (used to pass functions as arguments).
     FuncRef(String),
+    /// Heap closure value: function name plus captured variable values.
+    Closure {
+        func: String,
+        captures: Vec<(String, DataType)>,
+    },
     /// Call a function through a pointer value (e.g. a `func(...)` parameter).
     IndirectCall {
         callee: Box<IRExpr>,
@@ -230,6 +235,17 @@ pub struct IRBuilder {
     // Tracks local variable types in the current function scope so that
     // captured variables (free vars in lambdas) can be typed correctly.
     var_types: HashMap<String, DataType>,
+    // Most recently compiled lambda: (anonymous fn name, captured var names).
+    last_lambda: Option<(String, Vec<String>)>,
+    // Local variable holding a lambda → (anonymous fn name, captured var names).
+    // Used at indirect call sites to prepend captured values as leading args.
+    lambda_captures: HashMap<String, (String, Vec<String>)>,
+    // Struct types that define a `drop` method (impl Drop); locals of these
+    // types get an automatic `drop()` call when their block ends normally.
+    drop_types: HashSet<String>,
+    // Locals declared in the current block scope: (name, type). Used to emit
+    // automatic `drop()` calls at the end of the block.
+    scope_locals: Vec<(String, DataType)>,
     // Module-level mutable `var` declarations collected during build().
     globals: Vec<(String, DataType, Option<IRExpr>)>,
     target: String,
@@ -266,6 +282,10 @@ impl IRBuilder {
             tmp_counter: 0,
             lambda_counter: 0,
             var_types: HashMap::new(),
+            last_lambda: None,
+            lambda_captures: HashMap::new(),
+            drop_types: HashSet::new(),
+            scope_locals: Vec::new(),
             globals: Vec::new(),
             target: String::new(),
         }
@@ -678,6 +698,7 @@ impl IRBuilder {
                 sub_builder.enum_payload_types = self.enum_payload_types.clone();
                 sub_builder.enum_generic_params = self.enum_generic_params.clone();
                 sub_builder.var_types = self.var_types.clone();
+                sub_builder.drop_types = self.drop_types.clone();
                 sub_builder.block_depth = 2;
 
                 // ---- 新增：处理枚举变体模式中的变量绑定 ----
@@ -773,6 +794,7 @@ impl IRBuilder {
             sub_builder.enum_payload_types = self.enum_payload_types.clone();
             sub_builder.enum_generic_params = self.enum_generic_params.clone();
             sub_builder.var_types = self.var_types.clone();
+            sub_builder.drop_types = self.drop_types.clone();
             // Set block_depth > 1 so tail expressions don't generate Returns,
             // but instead leave values on the expression stack for the parent context
             sub_builder.block_depth = 2;
@@ -821,6 +843,29 @@ impl IRBuilder {
                 }
             }
             MatchPattern::Variable(_name) => IRExpr::Literal(LitValue::Bool(true)),
+            MatchPattern::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                // `a..b`  → scrutinee >= a && scrutinee < b
+                // `a..=b` → scrutinee >= a && scrutinee <= b
+                let ge = IRExpr::Binary {
+                    op: ">=".to_string(),
+                    left: Box::new(scrutinee.clone()),
+                    right: Box::new(IRExpr::Literal(LitValue::Int(*start))),
+                };
+                let upper = IRExpr::Binary {
+                    op: if *inclusive { "<=" } else { "<" }.to_string(),
+                    left: Box::new(scrutinee.clone()),
+                    right: Box::new(IRExpr::Literal(LitValue::Int(*end))),
+                };
+                IRExpr::Binary {
+                    op: "&&".to_string(),
+                    left: Box::new(ge),
+                    right: Box::new(upper),
+                }
+            }
             MatchPattern::EnumVariant {
                 enum_name,
                 variant_name,
@@ -1548,6 +1593,7 @@ impl IRBuilder {
                 DataType::Int
             }
             IRExpr::FuncRef(name) => self.ir_function_type(name).unwrap_or(DataType::Unknown),
+            IRExpr::Closure { func, .. } => self.ir_function_type(func).unwrap_or(DataType::Unknown),
             IRExpr::IndirectCall { callee, .. } => match self.infer_expr_type(callee) {
                 DataType::Function { return_type, .. } => *return_type,
                 _ => DataType::Unknown,
@@ -1980,9 +2026,24 @@ impl AstVisitor for IRBuilder {
         self.current_struct = None;
         self.in_impl = false;
 
+        // A type implementing the `Drop` trait gets automatic cleanup at
+        // scope exit (if it defines a one-argument drop method).
+        let trait_name = node.get_trait_name().map(str::to_string);
+        let implements_drop = trait_name
+            .as_deref()
+            .is_some_and(|t| t == "Drop" || t.ends_with("::Drop"));
+        if implements_drop
+            && methods
+                .iter()
+                .any(|m| m.name.ends_with("::drop") && m.params.len() == 1)
+        {
+            let base = struct_name.split('<').next().unwrap_or(&struct_name);
+            self.drop_types.insert(struct_name.clone());
+            self.drop_types.insert(base.to_string());
+        }
         let ir_impl = IRImpl {
             struct_name,
-            trait_name: node.get_trait_name().map(str::to_string),
+            trait_name,
             generic_params,
             methods,
             attributes: Vec::new(),
@@ -2111,10 +2172,53 @@ impl AstVisitor for IRBuilder {
 
     fn visit_block(&mut self, node: &Block) {
         let saved_var_types = self.var_types.clone();
+        let saved_lambda_captures = self.lambda_captures.clone();
+        let saved_scope_locals = std::mem::take(&mut self.scope_locals);
         for stmt in node.get_statements() {
             stmt.accept(self);
         }
+        // Automatic Drop: emit drop() calls for locals whose struct type
+        // defines a drop method, in reverse declaration order. Only reached
+        // on the normal fall-through path of the block.
+        let locals = std::mem::replace(&mut self.scope_locals, saved_scope_locals);
+        let tail_ret = matches!(self.current_block.last(), Some(IRStmt::Return(Some(_))));
+        let hard_term = matches!(
+            self.current_block.last(),
+            Some(IRStmt::Return(None)) | Some(IRStmt::Break) | Some(IRStmt::Continue)
+        );
+        if !hard_term {
+            // If the block ends with `return expr`, emit drops before the
+            // return instead of after it (unreachable code).
+            let insert_at = if tail_ret {
+                self.current_block.len() - 1
+            } else {
+                self.current_block.len()
+            };
+            let mut drops = Vec::new();
+            for (name, ty) in locals.into_iter().rev() {
+                let DataType::Struct(sname) = &ty else {
+                    continue;
+                };
+                let base = sname.split('<').next().unwrap_or(sname.as_str());
+                if self.drop_types.contains(base) || self.drop_types.contains(sname.as_str()) {
+                    if tail_ret
+                        && let Some(IRStmt::Return(Some(ret_expr))) = self.current_block.last()
+                        && expr_mentions_var(ret_expr, &name)
+                    {
+                        continue;
+                    }
+                    drops.push(IRStmt::Expression(IRExpr::MethodCall {
+                        object: Box::new(IRExpr::Variable(name)),
+                        method: "drop".to_string(),
+                        args: Vec::new(),
+                        generic_args: Vec::new(),
+                    }));
+                }
+            }
+            self.current_block.splice(insert_at..insert_at, drops);
+        }
         self.var_types = saved_var_types;
+        self.lambda_captures = saved_lambda_captures;
     }
 
     fn visit_declaration(&mut self, node: &Declaration) {
@@ -2185,6 +2289,8 @@ impl AstVisitor for IRBuilder {
                 sub.enum_generic_params = self.enum_generic_params.clone();
                 sub.methods = self.methods.clone();
                 sub.var_types = self.var_types.clone();
+                sub.lambda_captures = self.lambda_captures.clone();
+                sub.drop_types = self.drop_types.clone();
                 sub.in_function = self.in_function;
                 // If it's a Block, iterate its statements. Otherwise run the
                 // `accept` on the node directly (it already implements
@@ -2274,12 +2380,36 @@ impl AstVisitor for IRBuilder {
         if !self.in_function && node.get_keyword() == "var" {
             self.globals.push((name, ty, init));
         } else {
+            // Track variables bound to a lambda so indirect calls can supply
+            // the captured variables as leading arguments.
+            let recorded = match &init {
+                Some(IRExpr::FuncRef(fname)) => {
+                    if let Some((lname, caps)) = &self.last_lambda
+                        && lname == fname
+                    {
+                        Some((lname.clone(), caps.clone()))
+                    } else {
+                        self.lambda_captures.get(fname).cloned()
+                    }
+                }
+                Some(IRExpr::Variable(other)) => self.lambda_captures.get(other).cloned(),
+                _ => None,
+            };
+            match recorded {
+                Some(entry) => {
+                    self.lambda_captures.insert(name.clone(), entry);
+                }
+                None => {
+                    self.lambda_captures.remove(&name);
+                }
+            }
             self.current_block.push(IRStmt::Declaration {
                 name: name.clone(),
                 ty: ty.clone(),
                 init,
             });
-            self.var_types.insert(name, ty);
+            self.var_types.insert(name.clone(), ty.clone());
+            self.scope_locals.push((name, ty));
         }
     }
 
@@ -2311,7 +2441,28 @@ impl AstVisitor for IRBuilder {
         } else {
             None
         };
-        self.current_block.push(IRStmt::Return(value));
+        let mut drops = Vec::new();
+        for (name, ty) in self.scope_locals.iter().rev() {
+            let DataType::Struct(sname) = ty else {
+                continue;
+            };
+            let base = sname.split('<').next().unwrap_or(sname.as_str());
+            if self.drop_types.contains(base) || self.drop_types.contains(sname.as_str()) {
+                if let Some(ref ret_expr) = value
+                    && expr_mentions_var(ret_expr, name)
+                {
+                    continue;
+                }
+                drops.push(IRStmt::Expression(IRExpr::MethodCall {
+                    object: Box::new(IRExpr::Variable(name.clone())),
+                    method: "drop".to_string(),
+                    args: Vec::new(),
+                    generic_args: Vec::new(),
+                }));
+            }
+        }
+        drops.push(IRStmt::Return(value));
+        self.current_block.extend(drops);
     }
 
     fn visit_if_statement(&mut self, node: &IfStatement) {
@@ -2392,6 +2543,20 @@ impl AstVisitor for IRBuilder {
             self.current_block
                 .push(IRStmt::DebugLocation(node.source_line()));
         }
+        for (name, ty) in self.scope_locals.iter().rev() {
+            let DataType::Struct(sname) = ty else {
+                continue;
+            };
+            let base = sname.split('<').next().unwrap_or(sname.as_str());
+            if self.drop_types.contains(base) || self.drop_types.contains(sname.as_str()) {
+                self.current_block.push(IRStmt::Expression(IRExpr::MethodCall {
+                    object: Box::new(IRExpr::Variable(name.clone())),
+                    method: "drop".to_string(),
+                    args: Vec::new(),
+                    generic_args: Vec::new(),
+                }));
+            }
+        }
         self.current_block.push(IRStmt::Break);
     }
 
@@ -2399,6 +2564,20 @@ impl AstVisitor for IRBuilder {
         if node.source_line() > 0 {
             self.current_block
                 .push(IRStmt::DebugLocation(node.source_line()));
+        }
+        for (name, ty) in self.scope_locals.iter().rev() {
+            let DataType::Struct(sname) = ty else {
+                continue;
+            };
+            let base = sname.split('<').next().unwrap_or(sname.as_str());
+            if self.drop_types.contains(base) || self.drop_types.contains(sname.as_str()) {
+                self.current_block.push(IRStmt::Expression(IRExpr::MethodCall {
+                    object: Box::new(IRExpr::Variable(name.clone())),
+                    method: "drop".to_string(),
+                    args: Vec::new(),
+                    generic_args: Vec::new(),
+                }));
+            }
         }
         self.current_block.push(IRStmt::Continue);
     }
@@ -2486,7 +2665,7 @@ impl AstVisitor for IRBuilder {
         if node.is_float_literal() {
             self.push_expr(IRExpr::Literal(LitValue::Float(v)));
         } else {
-            self.push_expr(IRExpr::Literal(LitValue::Int(v as i64)));
+            self.push_expr(IRExpr::Literal(LitValue::Int(node.get_int_value())));
         }
     }
 
@@ -2504,6 +2683,42 @@ impl AstVisitor for IRBuilder {
 
     fn visit_binary_expression(&mut self, node: &BinaryExpression) {
         let op = node.get_operator().to_string();
+        if matches!(op.as_str(), "+" | "-" | "*") {
+            let mut constant_overflow = None;
+            if let (Some(left), Some(right)) = (node.get_left(), node.get_right()) {
+                left.accept(self);
+                let left_expr = self.pop_expr();
+                right.accept(self);
+                let right_expr = self.pop_expr();
+                if let (
+                    IRExpr::Literal(LitValue::Int(a)),
+                    IRExpr::Literal(LitValue::Int(b)),
+                ) = (&left_expr, &right_expr)
+                {
+                    let ai = *a as i128;
+                    let bi = *b as i128;
+                    let result = match op.as_str() {
+                        "+" => ai + bi,
+                        "-" => ai - bi,
+                        "*" => ai * bi,
+                        _ => 0,
+                    };
+                    if result < i64::MIN as i128 || result > i64::MAX as i128 {
+                        constant_overflow = Some(());
+                    }
+                }
+            }
+            if constant_overflow.is_some() {
+                self.push_expr(IRExpr::Call {
+                    func: "panic".to_string(),
+                    args: vec![IRExpr::Literal(LitValue::Str(
+                        "integer overflow".to_string(),
+                    ))],
+                    generic_args: Vec::new(),
+                });
+                return;
+            }
+        }
 
         // 处理赋值
         if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" {
@@ -2642,7 +2857,24 @@ impl AstVisitor for IRBuilder {
         if let Some(arg_list) = node.get_arguments() {
             for arg in arg_list {
                 arg.accept(self);
-                args.push(self.pop_expr());
+                let mut arg_expr = self.pop_expr();
+                if let IRExpr::Variable(ref name) = arg_expr
+                    && let Some((lname, caps)) = self.lambda_captures.get(name).cloned()
+                {
+                    arg_expr = IRExpr::Closure {
+                        func: lname,
+                        captures: caps
+                            .iter()
+                            .filter_map(|name| self.var_types.get(name).cloned().map(|ty| (name.clone(), ty)))
+                            .collect(),
+                    };
+                } else if let IRExpr::FuncRef(ref name) = arg_expr {
+                    arg_expr = IRExpr::Closure {
+                        func: name.clone(),
+                        captures: Vec::new(),
+                    };
+                }
+                args.push(arg_expr);
             }
         }
 
@@ -2753,6 +2985,19 @@ impl AstVisitor for IRBuilder {
                 // function), treat it as an indirect call through a function
                 // pointer. This supports higher-order functions where a
                 // `func(...)` parameter is called inside the body.
+                if let Some((lname, caps)) = self.lambda_captures.get(&func_name).cloned() {
+                    let mut full_args: Vec<IRExpr> = caps
+                        .iter()
+                        .map(|n| IRExpr::Variable(n.clone()))
+                        .collect();
+                    full_args.extend(args);
+                    self.push_expr(IRExpr::Call {
+                        func: lname,
+                        args: full_args,
+                        generic_args,
+                    });
+                    return;
+                }
                 if self.var_types.contains_key(&func_name) {
                     self.push_expr(IRExpr::IndirectCall {
                         callee: Box::new(IRExpr::Variable(func_name)),
@@ -2808,7 +3053,16 @@ impl AstVisitor for IRBuilder {
         let mut elements = Vec::new();
         for elem in node.get_elements() {
             elem.accept(self);
-            elements.push(self.pop_expr());
+            let mut expr = self.pop_expr();
+            if let IRExpr::Variable(ref name) = expr
+                && self.ir.functions.iter().any(|function| function.name == *name)
+            {
+                expr = IRExpr::Closure {
+                    func: name.clone(),
+                    captures: Vec::new(),
+                };
+            }
+            elements.push(expr);
         }
         if node.is_tuple() {
             self.push_expr(IRExpr::TupleLiteral(elements));
@@ -2870,29 +3124,16 @@ impl AstVisitor for IRBuilder {
         let tmp_name = format!("__match_result_{}", self.tmp_counter);
         self.tmp_counter += 1;
 
-        // Determine result type from the arms
-        // All current aggregate values and match control-flow results are
-        // represented as a machine word in the backend.  Using `Str` here
-        // made boolean and enum payload arms assign into a mismatched
-        // Cranelift variable.
-        let result_type = DataType::Int;
+        // 3a. Lower every arm body first.  Each arm's tail value is collected
+        // here so the result type can be inferred from the arms instead of
+        // being forced to `Int` (which made string results print as integers).
+        // Only simple scalar types are inferred; aggregate/enum arms stay in
+        // the machine-word representation used by the backend.
+        let mut arm_blocks: Vec<(IRExpr, IRBlock)> = Vec::with_capacity(arms.len());
+        let mut arm_types: Vec<DataType> = Vec::new();
 
-        // Initialize temp variable with default value
-        self.current_block.push(IRStmt::Declaration {
-            name: tmp_name.clone(),
-            ty: result_type.clone(),
-            init: Some(IRExpr::Literal(LitValue::Int(0))),
-        });
-        self.var_types.insert(tmp_name.clone(), result_type.clone());
-
-        // 3. Build if-else chain (iterating arms from back to front)
-        let mut else_block = None;
-
-        for arm in arms.iter().rev() {
-            // Build condition
+        for arm in arms.iter() {
             let cond = self.build_match_condition(&scrutinee, &arm.pattern);
-
-            // Build arm body with assignment to temp variable
             let mut then_block = IRBlock {
                 statements: Vec::new(),
             };
@@ -2906,6 +3147,7 @@ impl AstVisitor for IRBuilder {
                 sub_builder.enum_generic_params = self.enum_generic_params.clone();
                 sub_builder.methods = self.methods.clone();
                 sub_builder.var_types = self.var_types.clone();
+                sub_builder.drop_types = self.drop_types.clone();
                 sub_builder.block_depth = 2;
 
                 if let MatchPattern::EnumVariant {
@@ -2970,37 +3212,98 @@ impl AstVisitor for IRBuilder {
                 // sub-builder's current_block.  ExpressionStatements store
                 // values in current_block (not on expr_stack), so we need to
                 // look at the last statement to get the arm's result.
-                if let Some(last_stmt) = sub_builder.current_block.last_mut() {
-                    match last_stmt {
-                        IRStmt::Expression(expr) => {
-                            // Replace the Expression with an Assignment to the
-                            // temp variable so the result is captured.
-                            *last_stmt = IRStmt::Assignment {
-                                target: IRExpr::Variable(tmp_name.clone()),
-                                value: expr.clone(),
-                            };
-                        }
-                        IRStmt::Return(Some(expr)) => {
-                            *last_stmt = IRStmt::Assignment {
-                                target: IRExpr::Variable(tmp_name.clone()),
-                                value: expr.clone(),
-                            };
-                        }
-                        _ => {}
+                if let Some(last_stmt) = sub_builder.current_block.last() {
+                    let tail = match last_stmt {
+                        IRStmt::Expression(expr) => Some(expr.clone()),
+                        IRStmt::Return(Some(expr)) => Some(expr.clone()),
+                        _ => None,
+                    };
+                    if let Some(tail) = tail {
+                        arm_types.push(sub_builder.infer_expr_type(&tail));
                     }
                 }
-
                 then_block.statements.extend(sub_builder.current_block);
             }
 
-            // Create if statement
+            arm_blocks.push((cond, then_block));
+        }
+
+        // 3b. Choose the result type: a common scalar type shared by all arms
+        // (e.g. every arm yields `str`, `float`, or `bool`).  Anything else
+        // keeps the machine-word (`Int`) representation.
+        let result_type = match arm_types.first() {
+            Some(first)
+                if !arm_types.is_empty()
+                    && matches!(
+                        first,
+                        DataType::Str | DataType::Bool | DataType::Byte | DataType::Float
+                    )
+                    && arm_types.iter().all(|ty| ty == first) =>
+            {
+                first.clone()
+            }
+            _ => DataType::Int,
+        };
+
+        // 3c. Declare and initialize the temp variable now that its type is
+        // known.
+        let default_init = match result_type {
+            DataType::Str => IRExpr::Literal(LitValue::Str(String::new())),
+            DataType::Bool | DataType::Byte => IRExpr::Literal(LitValue::Bool(false)),
+            DataType::Float => IRExpr::Literal(LitValue::Float(0.0)),
+            _ => IRExpr::Literal(LitValue::Int(0)),
+        };
+        self.current_block.push(IRStmt::Declaration {
+            name: tmp_name.clone(),
+            ty: result_type.clone(),
+            init: Some(default_init),
+        });
+        self.var_types.insert(tmp_name.clone(), result_type.clone());
+
+        // 3d. Rewrite each arm's tail value into an assignment to the temp
+        // variable, then build the if-else chain (iterating arms from back to
+        // front so the first arm ends up outermost).
+        // When no arm is a catch-all (`_` or a binding), an unmatched value
+        // would otherwise leave the result at its default value.  Emit a
+        // runtime panic in the innermost else branch instead of silently
+        // returning garbage.
+        let has_catch_all = arms.iter().any(|arm| {
+            matches!(
+                arm.pattern,
+                MatchPattern::Wildcard | MatchPattern::Variable(_)
+            )
+        });
+        let mut else_block = None;
+        for (arm_index, (cond, mut then_block)) in arm_blocks.into_iter().rev().enumerate() {
+            if !has_catch_all && arm_index == 0 {
+                else_block = Some(IRBlock {
+                    statements: vec![IRStmt::Expression(IRExpr::Call {
+                        func: "panic".to_string(),
+                        args: vec![IRExpr::Literal(LitValue::Str(
+                            "match: unmatched value".to_string(),
+                        ))],
+                        generic_args: Vec::new(),
+                    })],
+                });
+            }
+            if let Some(last_stmt) = then_block.statements.last_mut() {
+                match last_stmt {
+                    IRStmt::Expression(expr) | IRStmt::Return(Some(expr)) => {
+                        let value = expr.clone();
+                        *last_stmt = IRStmt::Assignment {
+                            target: IRExpr::Variable(tmp_name.clone()),
+                            value,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+
             let if_stmt = IRStmt::If {
                 cond,
                 then_block,
                 else_block: else_block.take(),
             };
-
-            // Wrap in a Block
             let mut block = IRBlock {
                 statements: Vec::new(),
             };
@@ -3167,7 +3470,11 @@ impl AstVisitor for IRBuilder {
         // A standalone lambda (used as an argument, stored in a var, etc.)
         // is compiled into an anonymous function and its address is yielded
         // as a FuncRef so it can be passed to higher-order functions.
-        let (name, _captured) = self.compile_lambda_function(node);
+        let (name, captured) = self.compile_lambda_function(node);
+        self.last_lambda = Some((
+            name.clone(),
+            captured.iter().map(|(n, _)| n.clone()).collect(),
+        ));
         self.push_expr(IRExpr::FuncRef(name));
     }
 
@@ -3215,6 +3522,40 @@ impl AstVisitor for IRBuilder {
     fn visit_import_statement(&mut self, _node: &ImportStatement) {}
     fn visit_from_import_statement(&mut self, _node: &FromImportStatement) {}
     fn visit_export_statement(&mut self, _node: &ExportStatement) {}
+}
+
+/// Whether an IR expression references the given variable name (at any depth).
+fn expr_mentions_var(expr: &IRExpr, name: &str) -> bool {
+    match expr {
+        IRExpr::Variable(n) => n == name,
+        IRExpr::Binary { left, right, .. } => {
+            expr_mentions_var(left, name) || expr_mentions_var(right, name)
+        }
+        IRExpr::Unary { operand, .. } => expr_mentions_var(operand, name),
+        IRExpr::Call { args, .. } => args.iter().any(|a| expr_mentions_var(a, name)),
+        IRExpr::MethodCall { object, args, .. } => {
+            expr_mentions_var(object, name) || args.iter().any(|a| expr_mentions_var(a, name))
+        }
+        IRExpr::MemberAccess { object, .. } => expr_mentions_var(object, name),
+        IRExpr::ArrayIndex { array, index } => {
+            expr_mentions_var(array, name) || expr_mentions_var(index, name)
+        }
+        IRExpr::ArrayLiteral(items) | IRExpr::TupleLiteral(items) => {
+            items.iter().any(|a| expr_mentions_var(a, name))
+        }
+        IRExpr::StructLiteral { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_mentions_var(v, name))
+        }
+        IRExpr::Cast { expr, .. } | IRExpr::Bitcast { expr, .. } => expr_mentions_var(expr, name),
+        IRExpr::Assignment { target, value } => {
+            expr_mentions_var(target, name) || expr_mentions_var(value, name)
+        }
+        IRExpr::IndirectCall { callee, args } => {
+            expr_mentions_var(callee, name) || args.iter().any(|a| expr_mentions_var(a, name))
+        }
+        IRExpr::Closure { captures, .. } => captures.iter().any(|(n, _)| n == name),
+        IRExpr::Literal(_) | IRExpr::FuncRef(_) | IRExpr::None => false,
+    }
 }
 
 // ==================== 自由变量收集器（Lambda 捕获分析） ====================

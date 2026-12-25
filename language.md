@@ -9,9 +9,9 @@
 
 ## 1. Overview / 概述
 
-Gobol is a statically-typed, modular programming language with generics support. It combines Rust's safety features with Go's simplicity and Python's expressiveness. The compiler is written in Rust and targets both interpretation and native code generation.
+Gobol is a statically-typed, modular programming language with generics support. It combines Rust's safety features with Go's simplicity and Python's expressiveness. The compiler is written in Rust and compiles ahead-of-time to native code via Cranelift.
 
-Gobol 是一门静态类型、支持泛型的模块化编程语言。它融合了 Rust 的安全性、Go 的简洁和 Python 的表达力。编译器使用 Rust 编写，支持解释执行和原生代码生成。
+Gobol 是一门静态类型、支持泛型的模块化编程语言。它融合了 Rust 的安全性、Go 的简洁和 Python 的表达力。编译器使用 Rust 编写，通过 Cranelift 提前编译为原生代码。
 
 ---
 
@@ -484,12 +484,19 @@ val result = if x > 10 {
 ```gobol
 val grade = match score {
     100 => "A+",
-    90..99 => "A",
-    80..89 => "B",
-    70..79 => "C",
+    90..99 => "A",     // half-open: 90, 91, ..., 98
+    80..=89 => "B",    // inclusive: 80, 81, ..., 89
     _ => "F"
 };
 ```
+
+Supported patterns are literals, integer range patterns (`a..b` half-open, `a..=b` inclusive), enum variants (with optional payload bindings), `_` and a bare binding name. A range pattern requires an integer scrutinee and its start must not exceed its end.
+
+Patterns are not checked for exhaustiveness at compile time: a match without a catch-all arm compiles with a warning, and if no arm matches at runtime the program panics with `match: unmatched value`.
+
+支持字面量、整数范围模式（`a..b` 左闭右开，`a..=b` 两端包含）、枚举变体（可带负载绑定）、`_` 与裸变量绑定。范围模式要求被匹配值为整数类型，且起点不能大于终点。
+
+编译器不会因 match 缺少分支而报错：没有兜底分支时给出警告，运行时若没有任何分支匹配则触发 `panic: match: unmatched value` 终止程序。
 
 ### 8.3 for Loop / for 循环
 
@@ -581,9 +588,9 @@ var p2 = new Point(3, 4);      // new Type(args) sugar / new Type(args) 语法�
 var p3 = Point(3, 4);          // bare constructor sugar / 裸构造器语法糖
 ```
 
-**`Drop`** — Cleanup trait. Values that own heap memory or other resources (file handles, sockets, `Ref<T>` references) should implement `Drop`. The compiler inserts `drop(self)` calls when values go out of scope.
+**`Drop`** — Cleanup trait. Values that own heap memory or other resources (file handles, sockets, `Ref<T>` references) should implement `Drop`. For local variables whose struct type implements `Drop`, the compiler emits a `drop(self)` call when the enclosing block ends normally, in reverse declaration order. The call is not inserted on early `return`, `break`, or `continue` paths; call `drop()` explicitly there.
 
-**`Drop`** — 清理 trait。拥有堆内存或其他资源（文件句柄、socket、`Ref<T>` 引用）的值应实现 `Drop`。编译器会在值离开作用域时插入 `drop(self)` 调用。
+**`Drop`** — 清理 trait。拥有堆内存或其他资源（文件句柄、socket、`Ref<T>` 引用）的值应实现 `Drop`。对于类型实现了 `Drop` 的局部变量，编译器会在所在代码块正常结束时按声明逆序插入 `drop(self)` 调用；提前 `return`、`break`、`continue` 的路径不会插入，这些路径上可显式调用 `drop()`。
 
 ```gobol
 impl Drop for File {
@@ -608,11 +615,15 @@ Called when using `value as TargetType`.
 当使用 `value as TargetType` 时调用。
 
 The built-in `str as int` conversion parses a decimal integer with an optional
-leading `+` or `-`. Invalid text traps with a bad-conversion error; values
-outside the signed 64-bit range trap with an integer-overflow error.
+leading `+` or `-`. A single non-digit character (for example a one-character
+string obtained from indexing) converts to its Unicode code point, so
+`"中" as int` yields `20013`. Invalid text and values outside the signed
+64-bit range abort at runtime with a `panic:` message.
 
-内置的 `str as int` 会解析十进制整数，可带可选的前导 `+` 或 `-`。文本格式无效时
-会触发转换错误；超出有符号 64 位范围时会触发整数溢出错误。
+内置的 `str as int` 会解析十进制整数，可带可选的前导 `+` 或 `-`。单个非数字字符
+（例如索引得到的一字符字符串）会转换为其 Unicode 码点，如 `"中" as int` 得到
+`20013`。文本格式无效或超出有符号 64 位范围时，程序会在运行时以 `panic:` 信息
+终止。
 
 ### 9.3 Iterator Protocol / 迭代器协议
 
@@ -892,9 +903,9 @@ func main() {
 
 ### Memory Management / 内存管理
 
-Gobol uses a mark-sweep garbage collector for heap-allocated values. By default, all struct and enum allocations use `gobol_gc_alloc`, which registers the object with the GC. The GC sweeps unmarked objects, freeing unreachable memory.
+Gobol uses a mark-sweep garbage collector for heap-allocated values. By default, all struct and enum allocations use `gobol_gc_alloc`, which registers the object with the GC, and strings created at runtime (concatenation, case conversion, trimming, replacement, number formatting, single-character decoding) are allocated through the same collector. The GC sweeps unmarked objects, freeing unreachable memory.
 
-Gobol 使用标记-清除垃圾回收器管理堆分配的值。默认情况下，所有结构体和枚举分配使用 `gobol_gc_alloc`，将对象注册到 GC 中。GC 会清除未标记的对象，释放不可达内存。
+Gobol 使用标记-清除垃圾回收器管理堆分配的值。默认情况下，结构体和枚举的分配使用 `gobol_gc_alloc`，运行时生成的字符串（拼接、大小写转换、裁剪、替换、数字转字符串、单字符解码）也走同一个收集器。GC 会清除未标记的对象，释放不可达内存。
 
 **`#[no_gc]` — Manual memory / 手动内存管理:**
 

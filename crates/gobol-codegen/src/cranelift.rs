@@ -152,6 +152,9 @@ impl TypeResolver {
             ("gobol_eprintln", DataType::None_),
             ("gobol_read", DataType::Str),
             ("gobol_args_count", DataType::Int),
+            ("gobol_iadd", DataType::Int),
+            ("gobol_isub", DataType::Int),
+            ("gobol_imul", DataType::Int),
             ("gobol_args_get", DataType::Str),
             ("gobol_str_int", DataType::Str),
             ("gobol_str_float", DataType::Str),
@@ -161,6 +164,13 @@ impl TypeResolver {
             ("gobol_str_len", DataType::Int),
             ("gobol_str_get", DataType::Int),
             ("gobol_str_char", DataType::Str),
+            ("gobol_str_to_int", DataType::Int),
+            ("gobol_struct_clone", DataType::Int),
+            ("gobol_closure_new", DataType::Int),
+            ("gobol_closure_set_capture", DataType::None_),
+            ("gobol_closure_get_func", DataType::Int),
+            ("gobol_closure_get_capture_count", DataType::Int),
+            ("gobol_closure_get_capture", DataType::Int),
             ("gobol_str_contains", DataType::Bool),
             ("gobol_str_trim", DataType::Str),
             ("gobol_str_replace", DataType::Str),
@@ -551,6 +561,7 @@ impl TypeResolver {
                 _ => DataType::Int,
             },
             IRExpr::Assignment { target, .. } => self.infer_type(target),
+            IRExpr::Closure { func, .. } => self.func_signature(func).unwrap_or(DataType::Unknown),
             IRExpr::FuncRef(name) => self.func_signature(name).unwrap_or(DataType::Unknown),
             IRExpr::IndirectCall { callee, .. } => match self.infer_type(callee) {
                 DataType::Function { return_type, .. } => *return_type,
@@ -1047,6 +1058,32 @@ impl CraneliftBackend {
         sig.returns.push(AbiParam::new(types::I64));
         self.declare_import("gobol_read", sig);
 
+        // void gobol_panic(const char*) — prints to stderr and exits(1)
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_panic", sig);
+
+        // void gobol_panic_div_zero(void) — reports integer division by zero
+        let sig = self.module.make_signature();
+        self.declare_import("gobol_panic_div_zero", sig);
+
+        // void gobol_panic_overflow(void) — reports signed 64-bit overflow
+        let sig = self.module.make_signature();
+        self.declare_import("gobol_panic_overflow", sig);
+
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_iadd", sig.clone());
+        self.declare_import("gobol_isub", sig.clone());
+        self.declare_import("gobol_imul", sig);
+
+        // void gobol_exit(i64) — terminates the process with the given code
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_exit", sig);
+
         // i64 gobol_args_count()
         let mut sig = self.module.make_signature();
         sig.returns.push(AbiParam::new(types::I64));
@@ -1108,6 +1145,12 @@ impl CraneliftBackend {
         sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
         self.declare_import("gobol_str_char", sig);
+
+        // i64 gobol_str_to_int(const char*)
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_str_to_int", sig);
 
         // ptr gobol_alloc(i64)
         let mut sig = self.module.make_signature();
@@ -1226,6 +1269,41 @@ impl CraneliftBackend {
         sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
         self.declare_import("gobol_array_elem_addr", sig);
+
+        // Struct copy and closure runtime helpers.
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_struct_clone", sig);
+
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_closure_new", sig);
+
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_closure_set_capture", sig);
+
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_closure_get_func", sig);
+
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_closure_get_capture_count", sig);
+
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_closure_get_capture", sig);
 
         // ---- string extension methods ----
         // i64 gobol_str_contains(const char*, const char*)
@@ -2040,11 +2118,12 @@ impl CraneliftBackend {
             (DataType::Int, DataType::Str) => self.call_runtime(bcx, "gobol_str_int", &[v]),
             (DataType::Float, DataType::Str) => self.call_runtime(bcx, "gobol_str_float", &[v]),
             (DataType::Bool, DataType::Str) => self.call_runtime(bcx, "gobol_str_bool", &[v]),
-            (DataType::Str, DataType::Int) => self.translate_str_to_int(bcx, v),
+            (DataType::Str, DataType::Int) => self.call_runtime(bcx, "gobol_str_to_int", &[v]),
             _ => v,
         })
     }
 
+    #[allow(dead_code)]
     fn translate_str_to_int(&mut self, bcx: &mut FunctionBuilder, value: ir::Value) -> ir::Value {
         let index_var = bcx.declare_var(types::I64);
         let magnitude_var = bcx.declare_var(types::I64);

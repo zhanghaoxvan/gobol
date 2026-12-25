@@ -118,7 +118,30 @@ impl CraneliftBackend {
                 self.translate_assignment(bcx, target, value)?;
                 Ok(self.translate_expr(bcx, target)?)
             }
-            IRExpr::FuncRef(name) => self.translate_func_ref(bcx, name),
+            IRExpr::FuncRef(name) => {
+                let func_addr = self.translate_func_ref(bcx, name)?;
+                let count = bcx.ins().iconst(types::I64, 0);
+                Ok(self.call_runtime(bcx, "gobol_closure_new", &[func_addr, count]))
+            }
+            IRExpr::Closure { func, captures } => {
+                let func_addr = self.translate_func_ref(bcx, func)?;
+                let count = bcx.ins().iconst(types::I64, captures.len() as i64);
+                let closure = self.call_runtime(
+                    bcx,
+                    "gobol_closure_new",
+                    &[func_addr, count],
+                );
+                for (index, (name, _ty)) in captures.iter().enumerate() {
+                    let value = self.translate_expr(bcx, &IRExpr::Variable(name.clone()))?;
+                    let idx = bcx.ins().iconst(types::I64, index as i64);
+                    self.call_runtime(
+                        bcx,
+                        "gobol_closure_set_capture",
+                        &[closure, idx, value],
+                    );
+                }
+                Ok(closure)
+            }
             IRExpr::IndirectCall { callee, args } => {
                 self.translate_indirect_call(bcx, callee, args)
             }
@@ -184,11 +207,11 @@ impl CraneliftBackend {
 
         // Integer / pointer operations.
         Ok(match op {
-            "+" => bcx.ins().iadd(l, r),
-            "-" => bcx.ins().isub(l, r),
-            "*" => bcx.ins().imul(l, r),
-            "/" => bcx.ins().sdiv(l, r),
-            "%" => bcx.ins().srem(l, r),
+            "+" => self.translate_checked_arith(bcx, "+", l, r),
+            "-" => self.translate_checked_arith(bcx, "-", l, r),
+            "*" => self.translate_checked_arith(bcx, "*", l, r),
+            "/" => self.translate_checked_div(bcx, l, r, false),
+            "%" => self.translate_checked_div(bcx, l, r, true),
             "==" => bcx.ins().icmp(IntCC::Equal, l, r),
             "!=" => bcx.ins().icmp(IntCC::NotEqual, l, r),
             "<" => bcx.ins().icmp(IntCC::SignedLessThan, l, r),
@@ -246,6 +269,97 @@ impl CraneliftBackend {
         bcx.seal_block(end_b);
         bcx.switch_to_block(end_b);
         Ok(end_param)
+    }
+
+    /// Lower an integer `+` / `-` / `*` with a signed overflow check.
+    /// Overflow calls `gobol_panic_overflow()`, which reports and exits(1),
+    /// instead of silently wrapping around 64 bits.
+    pub(super) fn translate_checked_arith(
+        &mut self,
+        bcx: &mut FunctionBuilder,
+        op: &str,
+        l: ir::Value,
+        r: ir::Value,
+    ) -> ir::Value {
+        // `add` on a raw machine pointer (e.g. `ptr + 1`) stays wrapping.
+        if bcx.func.dfg.value_type(l) != types::I64 {
+            return match op {
+                "+" => bcx.ins().iadd(l, r),
+                "-" => bcx.ins().isub(l, r),
+                _ => bcx.ins().imul(l, r),
+            };
+        }
+        let helper = match op {
+            "+" => "gobol_iadd",
+            "-" => "gobol_isub",
+            _ => "gobol_imul",
+        };
+        self.call_runtime(bcx, helper, &[l, r])
+    }
+
+    /// Lower integer `/` or `%` with a guarded divisor: dividing by zero
+    /// reports a runtime error instead of raising a hardware trap, and
+    /// `INT64_MIN / -1` wraps instead of trapping on overflow.
+    pub(super) fn translate_checked_div(
+        &mut self,
+        bcx: &mut FunctionBuilder,
+        l: ir::Value,
+        r: ir::Value,
+        is_rem: bool,
+    ) -> ir::Value {
+        if bcx.func.dfg.value_type(l) != types::I64 {
+            return if is_rem {
+                bcx.ins().srem(l, r)
+            } else {
+                bcx.ins().sdiv(l, r)
+            };
+        }
+        let ok_b = bcx.create_block();
+        let div_zero_b = bcx.create_block();
+        let neg_one_b = bcx.create_block();
+        let divide_b = bcx.create_block();
+        let end_b = bcx.create_block();
+        let end_param = bcx.append_block_param(end_b, types::I64);
+
+        let zero = bcx.ins().iconst(types::I64, 0);
+        let is_zero = bcx.ins().icmp(IntCC::Equal, r, zero);
+        bcx.ins().brif(is_zero, div_zero_b, &[], ok_b, &[]);
+        bcx.seal_block(div_zero_b);
+        bcx.seal_block(ok_b);
+
+        // Divisor is zero: report and terminate.
+        bcx.switch_to_block(div_zero_b);
+        self.call_runtime(bcx, "gobol_panic_div_zero", &[]);
+        bcx.ins().trap(ir::TrapCode::INTEGER_DIVISION_BY_ZERO);
+
+        // Divisor is non-zero: special-case -1 so INT64_MIN does not overflow.
+        bcx.switch_to_block(ok_b);
+        let is_neg_one = bcx.ins().icmp_imm_s(IntCC::Equal, r, -1);
+        bcx.ins().brif(is_neg_one, neg_one_b, &[], divide_b, &[]);
+        bcx.seal_block(neg_one_b);
+        bcx.seal_block(divide_b);
+
+        bcx.switch_to_block(neg_one_b);
+        let special = if is_rem {
+            bcx.ins().iconst(types::I64, 0)
+        } else {
+            let zero = bcx.ins().iconst(types::I64, 0);
+            bcx.ins().isub(zero, l)
+        };
+        bcx.ins()
+            .jump(end_b, &[BlockArg::Value(special)]);
+
+        bcx.switch_to_block(divide_b);
+        let result = if is_rem {
+            bcx.ins().srem(l, r)
+        } else {
+            bcx.ins().sdiv(l, r)
+        };
+        bcx.ins().jump(end_b, &[BlockArg::Value(result)]);
+
+        bcx.seal_block(end_b);
+        bcx.switch_to_block(end_b);
+        end_param
     }
 
     pub(super) fn binary_float(
@@ -311,7 +425,7 @@ impl CraneliftBackend {
                     bcx.ins().fneg(v)
                 } else {
                     let zero = bcx.ins().iconst(types::I64, 0);
-                    bcx.ins().isub(zero, v)
+                    self.translate_checked_arith(bcx, "-", zero, v)
                 }
             }
             "!" => {
@@ -345,12 +459,26 @@ impl CraneliftBackend {
         if let Some(rt) = builtin_runtime(func) {
             return Ok(self.translate_runtime_call(bcx, rt, args, func));
         }
-        // panic(msg)
+        // panic(msg) — report to stderr and terminate with exit code 1
         if func == "panic" {
-            if let Some(arg) = args.first() {
-                let s = self.to_string_value(bcx, arg)?;
-                self.call_runtime(bcx, "gobol_println", &[s]);
-            }
+            let msg = if let Some(arg) = args.first() {
+                self.to_string_value(bcx, arg)?
+            } else {
+                bcx.ins().iconst(types::I64, 0)
+            };
+            self.call_runtime(bcx, "gobol_panic", &[msg]);
+            return Ok(bcx.ins().iconst(types::I64, 0));
+        }
+        // exit(code) — terminate the process with the given status code
+        if func == "exit" {
+            let code = if let Some(arg) = args.first() {
+                let v = self.translate_expr(bcx, arg)?;
+                let arg_ty = self.type_resolver.infer_type(arg);
+                self.coerce(bcx, v, &arg_ty, &DataType::Int)?
+            } else {
+                bcx.ins().iconst(types::I64, 0)
+            };
+            self.call_runtime(bcx, "gobol_exit", &[code]);
             return Ok(bcx.ins().iconst(types::I64, 0));
         }
 
@@ -577,36 +705,93 @@ impl CraneliftBackend {
             ));
         }
 
-        let mut sig = self.module.make_signature();
-        for parameter in &parameters {
-            let ty = self.data_type_to_clif(parameter)?;
-            if ty == types::INVALID {
-                return Err(format!(
-                    "unsupported indirect-call parameter type '{}'",
-                    parameter
-                ));
-            }
-            sig.params.push(AbiParam::new(ty));
-        }
         let return_type = *return_type;
-        if return_type != DataType::None_ {
+        let ret_clif = if return_type == DataType::None_ {
+            None
+        } else {
             let ty = self.data_type_to_clif(&return_type)?;
             if ty == types::INVALID {
-                return Err(format!(
-                    "unsupported indirect-call return type '{}'",
-                    return_type
-                ));
+                return Err(format!("unsupported indirect-call return type '{}'", return_type));
             }
-            sig.returns.push(AbiParam::new(ty));
-        }
-        let sig_ref = bcx.import_signature(sig);
+            Some(ty)
+        };
 
-        let call = bcx.ins().call_indirect(sig_ref, callee_val, &arg_vals);
-        let results = bcx.inst_results(call);
-        if results.is_empty() {
-            Ok(bcx.ins().iconst(types::I64, 0))
+        let closure_count = self.call_runtime(
+            bcx,
+            "gobol_closure_get_capture_count",
+            &[callee_val],
+        );
+        let count_zero = bcx.ins().iconst(types::I64, 0);
+        let is_plain = bcx.ins().icmp(IntCC::Equal, closure_count, count_zero);
+        let plain_b = bcx.create_block();
+        let closure_b = bcx.create_block();
+        let end_b = bcx.create_block();
+        let end_param = ret_clif.map(|ty| bcx.append_block_param(end_b, ty));
+        bcx.ins().brif(is_plain, plain_b, &[], closure_b, &[]);
+        bcx.seal_block(plain_b);
+        bcx.seal_block(closure_b);
+
+        bcx.switch_to_block(plain_b);
+        let plain_func = self.call_runtime(
+            bcx,
+            "gobol_closure_get_func",
+            &[callee_val],
+        );
+        let mut plain_sig = self.module.make_signature();
+        for parameter in &parameters {
+            let ty = self.data_type_to_clif(parameter)?;
+            plain_sig.params.push(AbiParam::new(ty));
+        }
+        if let Some(ty) = ret_clif {
+            plain_sig.returns.push(AbiParam::new(ty));
+        }
+        let plain_ref = bcx.import_signature(plain_sig);
+        let plain_call = bcx.ins().call_indirect(plain_ref, plain_func, &arg_vals);
+        let plain_result = bcx.inst_results(plain_call).first().copied();
+        if let (Some(_ty), Some(value)) = (ret_clif, plain_result) {
+            bcx.ins().jump(end_b, &[BlockArg::Value(value)]);
         } else {
-            Ok(results[0])
+            bcx.ins().jump(end_b, &[]);
+        }
+
+        bcx.switch_to_block(closure_b);
+        let closure_func = self.call_runtime(
+            bcx,
+            "gobol_closure_get_func",
+            &[callee_val],
+        );
+        let mut closure_sig = self.module.make_signature();
+        closure_sig.params.push(AbiParam::new(types::I64));
+        for parameter in &parameters {
+            let ty = self.data_type_to_clif(parameter)?;
+            closure_sig.params.push(AbiParam::new(ty));
+        }
+        if let Some(ty) = ret_clif {
+            closure_sig.returns.push(AbiParam::new(ty));
+        }
+        let closure_ref = bcx.import_signature(closure_sig);
+        let capture_idx = bcx.ins().iconst(types::I64, 0);
+        let capture = self.call_runtime(
+            bcx,
+            "gobol_closure_get_capture",
+            &[callee_val, capture_idx],
+        );
+        let mut closure_args = vec![capture];
+        closure_args.extend(arg_vals);
+        let closure_call = bcx.ins().call_indirect(closure_ref, closure_func, &closure_args);
+        let closure_result = bcx.inst_results(closure_call).first().copied();
+        if let (Some(_ty), Some(value)) = (ret_clif, closure_result) {
+            bcx.ins().jump(end_b, &[BlockArg::Value(value)]);
+        } else {
+            bcx.ins().jump(end_b, &[]);
+        }
+
+        bcx.seal_block(end_b);
+        bcx.switch_to_block(end_b);
+        if let Some(param) = end_param {
+            Ok(param)
+        } else {
+            Ok(bcx.ins().iconst(types::I64, 0))
         }
     }
 
@@ -696,8 +881,22 @@ impl CraneliftBackend {
             self.call_runtime(bcx, rt, arg_vals);
             return Ok(bcx.ins().iconst(types::I64, 0));
         }
-        // panic(msg)
+        // panic(msg) — report to stderr and terminate with exit code 1
         if func == "panic" {
+            let msg = arg_vals
+                .first()
+                .copied()
+                .unwrap_or_else(|| bcx.ins().iconst(types::I64, 0));
+            self.call_runtime(bcx, "gobol_panic", &[msg]);
+            return Ok(bcx.ins().iconst(types::I64, 0));
+        }
+        // exit(code) — terminate the process with the given status code
+        if func == "exit" {
+            let code = arg_vals
+                .first()
+                .copied()
+                .unwrap_or_else(|| bcx.ins().iconst(types::I64, 0));
+            self.call_runtime(bcx, "gobol_exit", &[code]);
             return Ok(bcx.ins().iconst(types::I64, 0));
         }
 
@@ -1356,8 +1555,8 @@ impl CraneliftBackend {
                 "add" => bcx.ins().iadd(l, r),
                 "sub" => bcx.ins().isub(l, r),
                 "mul" => bcx.ins().imul(l, r),
-                "div" => bcx.ins().sdiv(l, r),
-                "rem" => bcx.ins().srem(l, r),
+                "div" => self.translate_checked_div(bcx, l, r, false),
+                "rem" => self.translate_checked_div(bcx, l, r, true),
                 "eq" => bcx.ins().icmp(IntCC::Equal, l, r),
                 "ne" => bcx.ins().icmp(IntCC::NotEqual, l, r),
                 "lt" => bcx.ins().icmp(IntCC::SignedLessThan, l, r),

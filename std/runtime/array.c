@@ -11,6 +11,7 @@
 #include "types.h"
 #include "array.h"
 #include "gc.h"
+#include "entry.h"
 
 void *gobol_array_new(void) {
     return gobol_gc_alloc(sizeof(GobolArray));
@@ -49,12 +50,16 @@ long long gobol_array_len(const GobolArray *arr) {
 }
 
 long long gobol_array_get(const GobolArray *arr, long long i) {
-    if (!arr || i < 0 || i >= arr->len) return 0;
+    if (i < 0 || !arr || i >= arr->len) {
+        gobol_panic("array index out of bounds");
+    }
     return arr->data[i];
 }
 
 void gobol_array_set(GobolArray *arr, long long i, long long val) {
-    if (!arr || i < 0 || i >= arr->len) return;
+    if (i < 0 || !arr || i >= arr->len) {
+        gobol_panic("array index out of bounds");
+    }
     arr->data[i] = val;
 }
 

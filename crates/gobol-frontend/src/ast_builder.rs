@@ -2413,6 +2413,9 @@ impl AstBuilder {
             if is_float {
                 return Some(Box::new(NumberLiteral::new_float(value)));
             } else {
+                if let Ok(int_value) = raw.parse::<i64>() {
+                    return Some(Box::new(NumberLiteral::new_int(int_value)));
+                }
                 return Some(Box::new(NumberLiteral::new(value)));
             }
         }
@@ -2694,6 +2697,26 @@ impl AstBuilder {
         if self.match_type(&TokenType::Number) {
             let val = self.current_token().value.clone();
             self.advance();
+            // Integer range pattern: `a..b` (exclusive) or `a..=b` (inclusive).
+            if !val.contains('.') && matches!(self.current_token().value.as_str(), ".." | "..=") {
+                let inclusive = self.current_token().value == "..=";
+                self.advance();
+                if !self.match_type(&TokenType::Number) {
+                    self.log_error("Expected integer bound after range pattern '..'");
+                    return None;
+                }
+                let end_val = self.current_token().value.clone();
+                self.advance();
+                if end_val.contains('.') {
+                    self.log_error("Range pattern bounds must be integers");
+                    return None;
+                }
+                return Some(MatchPattern::Range {
+                    start: val.parse().unwrap_or(0),
+                    end: end_val.parse().unwrap_or(0),
+                    inclusive,
+                });
+            }
             if val.contains('.') {
                 return Some(MatchPattern::Literal(RtValueSimple::FloatStr(val)));
             } else {

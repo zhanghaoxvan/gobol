@@ -2313,6 +2313,7 @@ impl Expression for Identifier {
 
 pub struct NumberLiteral {
     value: f64,
+    int_value: i64,
     is_float: bool,
     pub attributes: Vec<Attribute>,
 }
@@ -2321,6 +2322,15 @@ impl NumberLiteral {
     pub fn new(value: f64) -> Self {
         NumberLiteral {
             value,
+            int_value: value as i64,
+            is_float: false,
+            attributes: Vec::new(),
+        }
+    }
+    pub fn new_int(value: i64) -> Self {
+        NumberLiteral {
+            value: value as f64,
+            int_value: value,
             is_float: false,
             attributes: Vec::new(),
         }
@@ -2329,6 +2339,7 @@ impl NumberLiteral {
     pub fn new_float(value: f64) -> Self {
         NumberLiteral {
             value,
+            int_value: value as i64,
             is_float: true,
             attributes: Vec::new(),
         }
@@ -2336,6 +2347,9 @@ impl NumberLiteral {
 
     pub fn get_value(&self) -> f64 {
         self.value
+    }
+    pub fn get_int_value(&self) -> i64 {
+        self.int_value
     }
 
     pub fn is_float_literal(&self) -> bool {
@@ -3169,6 +3183,12 @@ pub enum MatchPattern {
     Literal(RtValueSimple),
     Wildcard,
     Variable(String),
+    /// Integer range pattern: `a..b` (exclusive) or `a..=b` (inclusive).
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
     EnumVariant {
         enum_name: String,
         variant_name: String,

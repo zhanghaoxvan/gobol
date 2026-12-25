@@ -119,7 +119,13 @@ fn run_gobol_with_args_and_stdin(
     // contends on the target dir lock when tests run in parallel).
     let _guard = BUILD_LOCK.lock().unwrap();
     let build_output = Command::new(gobol_binary())
-        .args(["build", file_path, "-o", temp_bin.to_str().unwrap()])
+        .args([
+            "build",
+            "--no-incremental",
+            file_path,
+            "-o",
+            temp_bin.to_str().unwrap(),
+        ])
         .current_dir(workspace_root())
         .current_dir(workspace_root())
         .output()

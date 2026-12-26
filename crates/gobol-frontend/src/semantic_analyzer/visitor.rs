@@ -1698,6 +1698,15 @@ impl AstVisitor for SemanticAnalyzer {
                             .unwrap_or(&struct_name)
                             .to_string();
                     }
+                    match &obj_dt {
+                        DataType::Str => module_name = "str".to_string(),
+                        DataType::Int => module_name = "int".to_string(),
+                        DataType::Float => module_name = "float".to_string(),
+                        DataType::Bool => module_name = "bool".to_string(),
+                        DataType::Byte => module_name = "byte".to_string(),
+                        DataType::Array(_) => module_name = "array".to_string(),
+                        _ => {}
+                    }
                     func_name = member_name;
                 }
             }
@@ -1881,6 +1890,56 @@ impl AstVisitor for SemanticAnalyzer {
             return;
         }
 
+        // Direct generic impl dispatch for method syntax. This must run before
+        // module-qualifier isolation: primitive receivers are not modules.
+        if let Some(receiver_type) = receiver_type.clone() {
+            let owner_name = match &receiver_type {
+                DataType::Str => "str".to_string(),
+                DataType::Int => "int".to_string(),
+                DataType::Float => "float".to_string(),
+                DataType::Bool => "bool".to_string(),
+                DataType::Byte => "byte".to_string(),
+                DataType::Array(_) => "array".to_string(),
+                DataType::Struct(name) => name.split('<').next().unwrap_or(name).to_string(),
+                _ => String::new(),
+            };
+            if !owner_name.is_empty() {
+                let qualified = format!("{}::{}", owner_name, func_name);
+                let symbol = self
+                    .env
+                    .lookup_symbol(&qualified)
+                    .or_else(|| self.env.lookup_symbol(&func_name));
+                let known_str_method = matches!(
+                    owner_name.as_str(),
+                    "str"
+                ) && matches!(
+                    func_name.as_str(),
+                    "red" | "green" | "blue" | "yellow" | "magenta" | "cyan"
+                        | "white" | "bold" | "dim" | "italic" | "underline"
+                        | "blink" | "reverse" | "hidden" | "strike"
+                        | "color" | "fg" | "bg" | "fg256" | "bg256"
+                        | "rgb" | "bg_rgb"
+                );
+                if symbol.is_some() || known_str_method {
+                    let method_type = symbol
+                        .map(|s| s.data_type.clone())
+                        .unwrap_or(DataType::Str);
+                    let method_type = self.resolve_generic_method_type(
+                        &receiver_type,
+                        &method_type,
+                    );
+                    if let Some(args) = node.get_arguments() {
+                        for arg in args {
+                            arg.accept(self);
+                            self.type_stack.pop();
+                        }
+                    }
+                    self.type_stack.push(method_type);
+                    return;
+                }
+            }
+        }
+
         // Resolve module aliases (e.g., "import lib.math as m" → "m" maps to "lib.math")
         let resolved_module = self
             .module_aliases
@@ -1994,10 +2053,17 @@ impl AstVisitor for SemanticAnalyzer {
                     .map(|args| args.len() + 1)
                     .unwrap_or(1);
                 if self.impl_methods.contains(&(owner_name.clone(), func_name.clone(), explicit_arity)) {
-                    self.env
+                    let resolved = self.env
                         .lookup_symbol(&format!("{}::{}", owner_name, func_name))
                         .or_else(|| self.env.lookup_symbol(&func_name))
-                        .map(|symbol| symbol.data_type.clone())
+                        .map(|symbol| symbol.data_type.clone());
+                    if let Some(dt) = resolved {
+                        Some(dt)
+                    } else if matches!(owner_name.as_str(), "str") {
+                        Some(DataType::Str)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }

@@ -476,6 +476,9 @@ impl TypeResolver {
                 {
                     return DataType::Str;
                 }
+                if method == "recv_str" {
+                    return DataType::Str;
+                }
                 // Struct constructor: Type::new(...)
                 if method == "new"
                     && let IRExpr::Variable(name) = object.as_ref()
@@ -1441,6 +1444,13 @@ impl CraneliftBackend {
         sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
         self.declare_import("gobol_tcp_recv_bytes", sig);
+
+        // char* gobol_tcp_recv(i64 fd, i64 max_len)
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        self.declare_import("gobol_tcp_recv", sig);
 
         // unsigned char* gobol_tcp_recv_exact(i64, i64, i64*, char**)
         let mut sig = self.module.make_signature();

@@ -1127,6 +1127,18 @@ func main() {
     assert_eq!(result.stdout.trim(), "[hello");
 }
 
+#[test]
+fn test_generic_take_then_primitive_method_chain() {
+    let result = run_inline_test(
+        r#"func main() {
+    var result: Result<str, str> = Result::Ok("hello");
+    io::println(result.take().to_upper());
+}"#,
+    );
+    result.assert_success();
+    assert_eq!(result.stdout.trim(), "HELLO");
+}
+
 /// 用例：structs/point.gbl | 预期正常运行
 #[test]
 fn test_structs_point() {

@@ -2091,6 +2091,11 @@ impl SemanticAnalyzer {
                             if let Some(ref struct_name) = self.current_impl_struct {
                                 self.env
                                     .declare_function(&func_name, &return_type, struct_name);
+                                self.env.declare_function(
+                                    &format!("{}::{}", struct_name, func_name),
+                                    &return_type,
+                                    &self.current_module,
+                                );
                             }
                             declared_funcs.push((func_name, return_type));
                             self.current_generic_params = prev_generic;

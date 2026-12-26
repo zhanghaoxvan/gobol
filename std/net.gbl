@@ -35,6 +35,11 @@ impl TcpStream {
     #[intrinsic("tcp_recv_bytes")]
     func recv_bytes(self, max_len: int): Result<[byte], str>;
 
+    /// Receive up to max_len bytes and return a plain string.
+    #[intrinsic("tcp_recv_str")]
+    func recv_str(self, max_len: int): str;
+
+
     /// Receive exactly len bytes (blocks until all received; returns an error
     /// if the peer closes the connection before all bytes arrive).
     #[intrinsic("tcp_recv_exact")]

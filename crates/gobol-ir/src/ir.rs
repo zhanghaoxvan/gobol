@@ -1491,6 +1491,9 @@ impl IRBuilder {
                 args,
                 ..
             } => {
+                if method == "recv_str" {
+                    return DataType::Str;
+                }
                 // Struct constructor: Type::new(...)
                 if method == "new"
                     && let IRExpr::Variable(name) = object.as_ref()

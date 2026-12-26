@@ -151,7 +151,7 @@ def run_build_with_progress(cmd, cwd):
     lines = queue.Queue()
 
     def read_output():
-        for line in process.stdout:
+        for line in process.stdout: # type: ignore
             lines.put(line)
         lines.put(None)
 
@@ -430,7 +430,8 @@ def task_extension_guide(pause=True):
     print(f"{Colors.OKGREEN}│      vsce package{Colors.ENDC}")
     print(f"{Colors.OKGREEN}│      code --install-extension ./vscode-gobol-*.vsix{Colors.ENDC}")
     print(f"{Colors.OKGREEN}└─{Colors.ENDC}")
-
+    if pause:
+        input("Press Enter to return to main menu...")
 # ==================== CLI and Main TUI Loop ====================
 
 def parse_args():

@@ -905,6 +905,16 @@ impl CraneliftBackend {
         if let Some((owner, method)) = func.rsplit_once("::") {
             let struct_name = owner.rsplit("::").next().unwrap_or(owner);
             if let Some(rt) = self.struct_intrinsic_runtime(struct_name, method) {
+                if struct_name == "TcpStream" && method == "recv_str" {
+                    if arg_vals.len() < 2 {
+                        return Err(format!(
+                            "TcpStream::recv_str expects (stream, max_len), got {}",
+                            arg_vals.len()
+                        ));
+                    }
+                    let fd = self.call_runtime(bcx, "gobol_mem_load", &[arg_vals[0]]);
+                    return Ok(self.call_runtime(bcx, rt, &[fd, arg_vals[1]]));
+                }
                 let fret = self.type_resolver.func_return_type(func);
                 if (struct_name == "TcpStream" || struct_name == "TcpListener")
                     && let Some(kind) = self.net_intrinsic_kind(method, &fret)
@@ -955,6 +965,21 @@ impl CraneliftBackend {
         args: &[IRExpr],
     ) -> Result<ir::Value, String> {
         let obj_ty = self.type_resolver.infer_type(object);
+
+        if method == "recv_str" {
+            let obj_val = self.translate_expr(bcx, object)?;
+            let arg_vals = self.translate_args(bcx, args)?;
+            let rt = self
+                .struct_intrinsic_runtime("TcpStream", method)
+                .ok_or_else(|| format!("unknown TcpStream intrinsic '{}'", method))?;
+            return self.translate_net_intrinsic(
+                bcx,
+                rt,
+                NetIntrinsicKind::Plain,
+                Some(obj_val),
+                &arg_vals,
+            );
+        }
 
         if method == "take" && self.type_resolver.net_result_payload_type(object).is_some() {
             let result = self.translate_expr(bcx, object)?;
@@ -1281,6 +1306,7 @@ impl CraneliftBackend {
             ("TcpStream", "send_bytes") => Some("gobol_tcp_send_bytes"),
             ("TcpStream", "recv_bytes") => Some("gobol_tcp_recv_bytes"),
             ("TcpStream", "recv_exact") => Some("gobol_tcp_recv_exact"),
+            ("TcpStream", "recv_str") => Some("gobol_tcp_recv"),
             ("TcpStream", "close") => Some("gobol_tcp_close"),
             ("TcpStream", "set_read_timeout") => Some("gobol_tcp_set_read_timeout"),
             ("TcpStream", "set_write_timeout") => Some("gobol_tcp_set_write_timeout"),
@@ -1303,6 +1329,9 @@ impl CraneliftBackend {
         ret_ty: &DataType,
     ) -> Option<NetIntrinsicKind> {
         use NetIntrinsicKind::*;
+        if method == "recv_str" {
+            return Some(Plain);
+        }
         let payload = match method {
             "connect" | "bind" | "accept" => Some(OkPayload::Struct),
             "local_addr" | "remote_addr" => Some(OkPayload::Str),
@@ -1318,13 +1347,14 @@ impl CraneliftBackend {
         }
 
         match ret_ty {
+            DataType::Str => Some(Plain),
             DataType::Struct(s) if s.split('<').next() == Some("Result") => {
                 Some(Result_(OkPayload::Unit))
             }
             DataType::Struct(s) if s == "TcpStream" || s == "TcpListener" => {
                 Some(ValuePayload(OkPayload::Struct))
             }
-            DataType::Str | DataType::Int | DataType::Bool => Some(Plain),
+            DataType::Int | DataType::Bool => Some(Plain),
             _ => None,
         }
     }
